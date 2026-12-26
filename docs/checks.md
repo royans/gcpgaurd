@@ -280,3 +280,38 @@ If you are an AI assistant or security analyst reviewing `gcpguard` output for a
 - **Why it matters:** Catches silent admin backdoors (new Super Admin grants, 2SV downgrades, recovery email/phone changes, bulk user creation bursts) and logins from unseen IPs.
 - **What it checks:** Queries Admin Reports API `applications/admin` and `applications/login` over `recent_days` vs `baseline_days`.
 - **When deviations are OK:** Planned IT admin role changes or employees traveling on corporate VPNs.
+
+### `GCP-31` — Custom IAM Role Privilege Escalation Permissions (`full`, `Dry-Run First`)
+- **Why it matters:** Attackers and pentesters (`NetSPI/gcpwn`) exploit custom roles that grant `getAccessToken`, `getOpenIdToken`, `signBlob`, `setIamPolicy`, or `hmacKeys.create` even when predefined roles look clean.
+- **What it checks:** Lists project custom roles (`iam.googleapis.com/v1/projects/{p}/roles?view=FULL`) and flags any non-deleted role containing token-minting or policy-escalation permissions.
+- **When deviations are OK:** Narrowly scoped CI/CD or signing roles bound only to a single dedicated service account.
+
+### `GCP-32` — Cloud Scheduler Privileged SA & External Token Exfiltration (`full`, `Dry-Run First`)
+- **Why it matters:** Cloud Scheduler jobs with `oauthToken`/`oidcToken` pointing to external URLs or running as default Compute/App Engine SAs can exfiltrate SA tokens (`exploit_cloudscheduler_job`).
+- **What it checks:** Inspects enabled Cloud Scheduler jobs for `httpTarget.oauthToken`/`oidcToken` targeting non-Google URLs or using default SAs.
+- **When deviations are OK:** Authenticated webhooks to trusted first-party SaaS endpoints using a dedicated zero-privilege invoker SA.
+
+### `GCP-33` — API Gateway Privileged SA OIDC Minting (`full`, `Dry-Run First`)
+- **Why it matters:** API Gateway configs using default Compute/App Engine SAs can be abused via ESPv2 to mint Google-signed OIDC JWTs (`exploit_apigateway_as_sa_oidc`).
+- **What it checks:** Lists API Gateway APIs and configs and flags `gatewayServiceAccount` values that are empty or default Compute/App Engine SAs.
+- **When deviations are OK:** None — always use a dedicated invoker-only SA.
+
+### `GCP-34` — Deployment Manager & `@cloudservices` Editor Pivot (`full`, `Dry-Run First`)
+- **Why it matters:** Legacy Deployment Manager runs as `@cloudservices.gserviceaccount.com` (often `roles/editor`), allowing anyone with `deploymentmanager.deployments.create` to escalate to project Editor.
+- **What it checks:** Checks whether `deploymentmanager.googleapis.com` is enabled and whether `@cloudservices.gserviceaccount.com` holds `roles/editor` or `roles/owner`.
+- **When deviations are OK:** Legacy projects actively migrating off Deployment Manager to Terraform/Infrastructure Manager.
+
+### `GCP-35` — Cloud Workflows Privileged Service Accounts (`full`, `Dry-Run First`)
+- **Why it matters:** Cloud Workflows attached to default Compute/App Engine SAs execute arbitrary HTTP/GCP API steps with `Editor`-level privileges.
+- **What it checks:** Lists `workflows.googleapis.com` workflows and flags default Compute/App Engine SAs.
+- **When deviations are OK:** None — always attach a dedicated least-privilege SA.
+
+### `GCP-36` — Active GCS HMAC Keys (`full`, `Dry-Run First`)
+- **Why it matters:** S3-compatible GCS HMAC keys bypass `iam.disableServiceAccountKeyCreation` and are not visible in `GCP-01` (`serviceAccounts.keys.list`).
+- **What it checks:** Lists `storage/v1/projects/{p}/hmacKeys` and flags `ACTIVE` keys (`CRITICAL` if `>90d` old).
+- **When deviations are OK:** Active S3-compatible third-party migrations with `<90d` key rotation.
+
+### `GWS-07` — GCP-to-Workspace Domain-Wide Delegation (DWD) Pivot (`--workspace`, `Safe for Prod`)
+- **Why it matters:** Any GCP principal who can `signBlob` or `actAs` a DWD-enabled GCP Service Account can impersonate Workspace Super Admins (`--impersonate admin@...`).
+- **What it checks:** Cross-references GCP SA `oauth2ClientId`s against Workspace admin OAuth tokens for broad `admin.directory`, `mail.google.com`, or `drive` scopes.
+- **When deviations are OK:** Tightly scoped, documented DWD integrations restricted to a single non-admin service account.

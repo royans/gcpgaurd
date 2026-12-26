@@ -114,7 +114,7 @@ pub async fn handle_mcp_message(raw: &str) -> Option<Value> {
                 "tools": [
                     {
                         "name": "gcpguard_list_checks",
-                        "description": "List all 30 GCP and 6 Google Workspace security posture checks (no auth required).",
+                        "description": "List all 36 GCP and 7 Google Workspace security posture checks (no auth required).",
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {

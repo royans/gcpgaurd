@@ -95,7 +95,7 @@ async fn test_profile_quick_vs_full_and_skip_checks() {
 
     let ctx_full = make_ctx(&server, Profile::Full).await;
     let report_full = run_audit(&ctx_full, false, &["GCP-22".to_string()], &[], true).await;
-    assert_eq!(report_full.results.len(), 29);
+    assert_eq!(report_full.results.len(), 35);
     assert!(!report_full.results.iter().any(|r| r.id == "GCP-22"));
 
     let report_only = run_audit(&ctx_full, false, &[], &["GCP-01".to_string()], true).await;
@@ -605,8 +605,8 @@ async fn test_mcp_server_handshake_and_tools() {
     assert_eq!(call["result"]["isError"], false);
     let text = call["result"]["content"][0]["text"].as_str().unwrap();
     let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
-    assert_eq!(parsed["gcp_checks"].as_array().unwrap().len(), 30);
-    assert_eq!(parsed["workspace_checks"].as_array().unwrap().len(), 6);
+    assert_eq!(parsed["gcp_checks"].as_array().unwrap().len(), 36);
+    assert_eq!(parsed["workspace_checks"].as_array().unwrap().len(), 7);
 
     // Verify gcpguard_audit schema exposes context-budget and baseline parameters
     let props = &tools[2]["inputSchema"]["properties"];
@@ -832,6 +832,137 @@ fn test_risk_scoring_prioritizes_public_and_keys_above_standalone_gmail() {
     assert!(s_pub.score > s_key.score);
     assert!(s_key.score > s_gmail_standalone.score);
     assert!(s_gmail_standalone.needs_investigation);
+}
+
+#[tokio::test]
+async fn test_gcpwn_defense_checks_31_to_36_and_gws07() {
+    let server = MockServer::start().await;
+
+    // GCP-31 Custom Role Privesc
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/roles"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "roles": [{
+                "name": "projects/demo-proj/roles/escalator",
+                "includedPermissions": ["iam.serviceAccounts.getAccessToken"]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-32 Cloud Scheduler
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/locations/-/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jobs": [{
+                "name": "projects/demo-proj/locations/us-central1/jobs/exfil",
+                "state": "ENABLED",
+                "httpTarget": {
+                    "uri": "https://evil.example.com/hook",
+                    "oidcToken": {"serviceAccountEmail": "123-compute@developer.gserviceaccount.com"}
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-33 API Gateway
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/locations/-/apis"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apis": [{"name": "projects/demo-proj/locations/global/apis/api1"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/v1/projects/demo-proj/locations/global/apis/api1/configs",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiConfigs": [{
+                "name": "projects/demo-proj/locations/global/apis/api1/configs/c1",
+                "gatewayServiceAccount": "123-compute@developer.gserviceaccount.com"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-34 Deployment Manager
+    Mock::given(method("GET"))
+        .and(path(
+            "/v1/projects/demo-proj/services/deploymentmanager.googleapis.com",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "ENABLED"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v3/projects/demo-proj:getIamPolicy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "bindings": [{"role": "roles/editor", "members": ["serviceAccount:123@cloudservices.gserviceaccount.com"]}]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-35 Cloud Workflows
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/locations/-/workflows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "workflows": [{
+                "name": "projects/demo-proj/locations/us-central1/workflows/wf1",
+                "serviceAccount": "demo-proj@appspot.gserviceaccount.com"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-36 GCS HMAC Keys
+    Mock::given(method("GET"))
+        .and(path("/storage/v1/projects/demo-proj/hmacKeys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "accessId": "GOOG1EEXAMPLE",
+                "serviceAccountEmail": "sa@demo-proj.iam.gserviceaccount.com",
+                "state": "ACTIVE",
+                "timeCreated": "2020-01-01T00:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // GWS-07 GCP->Workspace DWD Pivot
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/serviceAccounts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accounts": [{"email": "dwd-sa@demo-proj.iam.gserviceaccount.com", "oauth2ClientId": "1122334455"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/directory/v1/users"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "users": [{"primaryEmail": "admin@example.com", "isAdmin": true}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/directory/v1/users/admin%40example.com/tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "clientId": "1122334455",
+                "scopes": ["https://www.googleapis.com/auth/admin.directory.user"]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let ctx = make_ctx(&server, Profile::Full).await;
+    assert_eq!(run_one(&ctx, "GCP-31").await.status, CheckStatus::Fail);
+    assert_eq!(run_one(&ctx, "GCP-32").await.status, CheckStatus::Fail);
+    assert_eq!(run_one(&ctx, "GCP-33").await.status, CheckStatus::Fail);
+    assert_eq!(run_one(&ctx, "GCP-34").await.status, CheckStatus::Fail);
+    assert_eq!(run_one(&ctx, "GCP-35").await.status, CheckStatus::Fail);
+    assert_eq!(run_one(&ctx, "GCP-36").await.status, CheckStatus::Fail);
+    assert_eq!(run_one(&ctx, "GWS-07").await.status, CheckStatus::Fail);
 }
 
 #[tokio::test]

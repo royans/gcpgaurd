@@ -1,6 +1,6 @@
 [package]
 name = "gcpguard"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Fast, zero-dependency, 100% read-only GCP and optional Google Workspace security posture auditor"
 license = "GPL-3.0-or-later"

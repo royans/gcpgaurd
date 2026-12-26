@@ -35,12 +35,30 @@ pub fn score_finding(check_id: &str, finding: &Finding, has_org: bool) -> RiskAs
             needs_investigation: false,
             investigation_hint: None,
         },
-        // Plaintext secrets & unconditioned WIF
-        "GCP-19" | "GCP-25" | "GCP-28" => RiskAssessment {
+        // Plaintext secrets & unconditioned WIF & GCP->Workspace DWD pivot
+        "GCP-19" | "GCP-25" | "GCP-28" | "GWS-07" => RiskAssessment {
             score: 92,
             priority: "P0",
             needs_investigation: false,
             investigation_hint: None,
+        },
+        // Custom IAM role privesc & active GCS HMAC keys
+        "GCP-31" | "GCP-36" => RiskAssessment {
+            score: 88,
+            priority: "P1",
+            needs_investigation: true,
+            investigation_hint: Some(
+                "Verify which principals hold this custom role or HMAC key and rotate/remove if unused.",
+            ),
+        },
+        // Cloud Scheduler, API Gateway, Deployment Manager, Cloud Workflows SA abuse
+        "GCP-32" | "GCP-33" | "GCP-34" | "GCP-35" => RiskAssessment {
+            score: 82,
+            priority: "P1",
+            needs_investigation: true,
+            investigation_hint: Some(
+                "Replace default Compute/App Engine SAs with a dedicated least-privilege service account.",
+            ),
         },
         // Public exposure (may be intentional CDN / open data -> needs investigation)
         "GCP-03" | "GCP-22" | "GCP-26" | "GCP-29" => RiskAssessment {

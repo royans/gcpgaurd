@@ -2,6 +2,8 @@ use crate::checks::{finalize_findings, skip_on_perm, Check};
 use crate::context::AuditContext;
 use crate::model::{BlastRadius, CheckResult, Finding, Severity};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::json;
 use std::sync::Arc;
 
 pub fn all_checks() -> Vec<Arc<dyn Check>> {
@@ -14,6 +16,12 @@ pub fn all_checks() -> Vec<Arc<dyn Check>> {
         Arc::new(Gcp28GceMetadataAndOsLogin),
         Arc::new(Gcp29PubSubHardening),
         Arc::new(Gcp30CloudDnsDnssec),
+        Arc::new(Gcp31CustomRolePrivesc),
+        Arc::new(Gcp32CloudSchedulerTokenExfil),
+        Arc::new(Gcp33ApiGatewayOidcMinting),
+        Arc::new(Gcp34DeploymentManagerPivot),
+        Arc::new(Gcp35CloudWorkflowsPrivilegedSa),
+        Arc::new(Gcp36GcsHmacKeys),
     ]
 }
 
@@ -969,6 +977,650 @@ impl Check for Gcp30CloudDnsDnssec {
             self.blast_radius(),
             findings,
             "All public Cloud DNS zones have DNSSEC enabled",
+        )
+    }
+}
+
+// ============================================================================
+// GCP-31: Custom IAM Role Privesc Permissions
+// ============================================================================
+struct Gcp31CustomRolePrivesc;
+
+#[async_trait]
+impl Check for Gcp31CustomRolePrivesc {
+    fn id(&self) -> &'static str {
+        "GCP-31"
+    }
+    fn blast_radius(&self) -> BlastRadius {
+        BlastRadius::DryRunFirst
+    }
+    fn name(&self) -> &'static str {
+        "Custom IAM Role Privilege Escalation Permissions"
+    }
+    fn category(&self) -> &'static str {
+        "IAM & Credentials"
+    }
+    fn is_quick(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, ctx: &AuditContext) -> CheckResult {
+        let dangerous = [
+            "iam.serviceAccounts.getAccessToken",
+            "iam.serviceAccounts.getOpenIdToken",
+            "iam.serviceAccounts.signBlob",
+            "iam.serviceAccounts.signJwt",
+            "iam.serviceAccounts.implicitDelegation",
+            "resourcemanager.projects.setIamPolicy",
+            "iam.roles.update",
+            "storage.hmacKeys.create",
+        ];
+        let mut findings = Vec::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+
+        for proj in &ctx.projects {
+            let path = format!("v1/projects/{proj}/roles?view=FULL");
+            match ctx
+                .client
+                .get_paginated(&ctx.client.endpoints.iam, &path, "roles")
+                .await
+            {
+                Ok(roles) => {
+                    any_ok = true;
+                    for r in roles {
+                        if r.get("deleted").and_then(|v| v.as_bool()) == Some(true) {
+                            continue;
+                        }
+                        let rname = r.get("name").and_then(|v| v.as_str()).unwrap_or("role");
+                        let perms = r
+                            .get("includedPermissions")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let matched: Vec<&str> = perms
+                            .iter()
+                            .filter_map(|p| p.as_str())
+                            .filter(|p| dangerous.contains(p))
+                            .collect();
+                        if !matched.is_empty() {
+                            findings.push(Finding {
+                                resource: rname.to_string(),
+                                severity: Severity::High,
+                                title: format!(
+                                    "Custom role grants privesc permissions: {}",
+                                    matched.join(", ")
+                                ),
+                                detail: format!(
+                                    "Custom role {rname} includes dangerous permissions ({}) that enable token minting or IAM escalation.",
+                                    matched.join(", ")
+                                ),
+                                remediation: None,
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
+                Err(_) => {}
+            }
+        }
+
+        if !any_ok {
+            if let Some(err) = last_err {
+                if let Some(s) = skip_on_perm(
+                    self.id(),
+                    self.name(),
+                    self.category(),
+                    self.blast_radius(),
+                    &err,
+                    "roles/iam.roleViewer",
+                ) {
+                    return s;
+                }
+            }
+        }
+
+        finalize_findings(
+            self.id(),
+            self.name(),
+            self.category(),
+            self.blast_radius(),
+            findings,
+            "No custom IAM roles grant token-minting or policy-escalation permissions",
+        )
+    }
+}
+
+// ============================================================================
+// GCP-32: Cloud Scheduler Privileged SA & External Token Exfil
+// ============================================================================
+struct Gcp32CloudSchedulerTokenExfil;
+
+#[async_trait]
+impl Check for Gcp32CloudSchedulerTokenExfil {
+    fn id(&self) -> &'static str {
+        "GCP-32"
+    }
+    fn blast_radius(&self) -> BlastRadius {
+        BlastRadius::DryRunFirst
+    }
+    fn name(&self) -> &'static str {
+        "Cloud Scheduler Privileged SA & External Token Exfiltration"
+    }
+    fn category(&self) -> &'static str {
+        "Compute & Serverless"
+    }
+    fn is_quick(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, ctx: &AuditContext) -> CheckResult {
+        let mut findings = Vec::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+
+        for proj in &ctx.projects {
+            let path = format!("v1/projects/{proj}/locations/-/jobs");
+            match ctx
+                .client
+                .get_paginated(&ctx.client.endpoints.cloudscheduler, &path, "jobs")
+                .await
+            {
+                Ok(jobs) => {
+                    any_ok = true;
+                    for job in jobs {
+                        if job.get("state").and_then(|v| v.as_str()) == Some("PAUSED") {
+                            continue;
+                        }
+                        let jname = job.get("name").and_then(|v| v.as_str()).unwrap_or("job");
+                        let uri = job
+                            .pointer("/httpTarget/uri")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let tok_sa = job
+                            .pointer("/httpTarget/oauthToken/serviceAccountEmail")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                job.pointer("/httpTarget/oidcToken/serviceAccountEmail")
+                                    .and_then(|v| v.as_str())
+                            })
+                            .unwrap_or("");
+                        if tok_sa.is_empty() {
+                            continue;
+                        }
+                        let is_google_target = uri.contains(".googleapis.com/")
+                            || uri.contains(".run.app")
+                            || uri.contains(".cloudfunctions.net");
+                        let is_default_sa = tok_sa
+                            .ends_with("-compute@developer.gserviceaccount.com")
+                            || tok_sa.ends_with("@appspot.gserviceaccount.com");
+                        if !is_google_target || is_default_sa {
+                            findings.push(Finding {
+                                resource: jname.to_string(),
+                                severity: Severity::High,
+                                title: format!(
+                                    "Cloud Scheduler job sends SA token ({tok_sa}) to {uri}"
+                                ),
+                                detail: format!(
+                                    "Scheduler job {jname} attaches OAuth/OIDC token for {tok_sa} targeting {uri}."
+                                ),
+                                remediation: None,
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
+                Err(_) => {}
+            }
+        }
+
+        if !any_ok {
+            if let Some(err) = last_err {
+                if let Some(s) = skip_on_perm(
+                    self.id(),
+                    self.name(),
+                    self.category(),
+                    self.blast_radius(),
+                    &err,
+                    "roles/cloudscheduler.viewer",
+                ) {
+                    return s;
+                }
+            }
+        }
+
+        finalize_findings(
+            self.id(),
+            self.name(),
+            self.category(),
+            self.blast_radius(),
+            findings,
+            "No Cloud Scheduler jobs send privileged SA tokens to external targets",
+        )
+    }
+}
+
+// ============================================================================
+// GCP-33: API Gateway Privileged SA OIDC Minting
+// ============================================================================
+struct Gcp33ApiGatewayOidcMinting;
+
+#[async_trait]
+impl Check for Gcp33ApiGatewayOidcMinting {
+    fn id(&self) -> &'static str {
+        "GCP-33"
+    }
+    fn blast_radius(&self) -> BlastRadius {
+        BlastRadius::DryRunFirst
+    }
+    fn name(&self) -> &'static str {
+        "API Gateway Privileged SA OIDC Minting"
+    }
+    fn category(&self) -> &'static str {
+        "Compute & Serverless"
+    }
+    fn is_quick(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, ctx: &AuditContext) -> CheckResult {
+        let mut findings = Vec::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+
+        for proj in &ctx.projects {
+            let apis_path = format!("v1/projects/{proj}/locations/-/apis");
+            match ctx
+                .client
+                .get_paginated(&ctx.client.endpoints.apigateway, &apis_path, "apis")
+                .await
+            {
+                Ok(apis) => {
+                    any_ok = true;
+                    for api in apis {
+                        let api_name = api.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if api_name.is_empty() {
+                            continue;
+                        }
+                        if let Ok(configs) = ctx
+                            .client
+                            .get_paginated(
+                                &ctx.client.endpoints.apigateway,
+                                &format!("v1/{api_name}/configs"),
+                                "apiConfigs",
+                            )
+                            .await
+                        {
+                            for cfg in configs {
+                                let cname =
+                                    cfg.get("name").and_then(|v| v.as_str()).unwrap_or("cfg");
+                                let sa = cfg
+                                    .get("gatewayServiceAccount")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if sa.is_empty()
+                                    || sa.ends_with("-compute@developer.gserviceaccount.com")
+                                    || sa.ends_with("@appspot.gserviceaccount.com")
+                                {
+                                    findings.push(Finding {
+                                        resource: cname.to_string(),
+                                        severity: Severity::High,
+                                        title: "API Gateway config uses default/privileged SA"
+                                            .to_string(),
+                                        detail: format!(
+                                            "API Gateway config {cname} uses gatewayServiceAccount='{sa}', risking OIDC JWT minting via ESPv2."
+                                        ),
+                                        remediation: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
+                Err(_) => {}
+            }
+        }
+
+        if !any_ok {
+            if let Some(err) = last_err {
+                if let Some(s) = skip_on_perm(
+                    self.id(),
+                    self.name(),
+                    self.category(),
+                    self.blast_radius(),
+                    &err,
+                    "roles/apigateway.viewer",
+                ) {
+                    return s;
+                }
+            }
+        }
+
+        finalize_findings(
+            self.id(),
+            self.name(),
+            self.category(),
+            self.blast_radius(),
+            findings,
+            "All API Gateway configs use dedicated least-privilege service accounts",
+        )
+    }
+}
+
+// ============================================================================
+// GCP-34: Deployment Manager & @cloudservices Editor Pivot
+// ============================================================================
+struct Gcp34DeploymentManagerPivot;
+
+#[async_trait]
+impl Check for Gcp34DeploymentManagerPivot {
+    fn id(&self) -> &'static str {
+        "GCP-34"
+    }
+    fn blast_radius(&self) -> BlastRadius {
+        BlastRadius::DryRunFirst
+    }
+    fn name(&self) -> &'static str {
+        "Deployment Manager & @cloudservices Editor Pivot"
+    }
+    fn category(&self) -> &'static str {
+        "IAM & Credentials"
+    }
+    fn is_quick(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, ctx: &AuditContext) -> CheckResult {
+        let mut findings = Vec::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+
+        for proj in &ctx.projects {
+            let svc_path = format!("v1/projects/{proj}/services/deploymentmanager.googleapis.com");
+            let dm_enabled = match ctx
+                .client
+                .get_json(&ctx.client.endpoints.serviceusage, &svc_path)
+                .await
+            {
+                Ok(v) => {
+                    any_ok = true;
+                    v.get("state").and_then(|s| s.as_str()) == Some("ENABLED")
+                }
+                Err(e) if e.is_permission_or_disabled() => {
+                    last_err = Some(e);
+                    false
+                }
+                Err(_) => false,
+            };
+
+            if dm_enabled {
+                findings.push(Finding {
+                    resource: format!("projects/{proj}/services/deploymentmanager.googleapis.com"),
+                    severity: Severity::Medium,
+                    title: "Legacy Deployment Manager API is enabled".to_string(),
+                    detail: format!(
+                        "Project {proj} has deploymentmanager.googleapis.com enabled (legacy @cloudservices.gserviceaccount.com pivot risk)."
+                    ),
+                    remediation: Some(format!(
+                        "gcloud services disable deploymentmanager.googleapis.com --project={proj}"
+                    )),
+                });
+            }
+
+            if let Ok(policy) = ctx
+                .client
+                .post_json(
+                    &ctx.client.endpoints.cloudresourcemanager,
+                    &format!("v3/projects/{proj}:getIamPolicy"),
+                    &json!({}),
+                )
+                .await
+            {
+                any_ok = true;
+                if let Some(bindings) = policy.get("bindings").and_then(|v| v.as_array()) {
+                    for b in bindings {
+                        let role = b.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(members) = b.get("members").and_then(|v| v.as_array()) {
+                            for m in members {
+                                let ms = m.as_str().unwrap_or("");
+                                if ms.ends_with("@cloudservices.gserviceaccount.com")
+                                    && (role == "roles/editor" || role == "roles/owner")
+                                {
+                                    findings.push(Finding {
+                                        resource: format!("projects/{proj}"),
+                                        severity: Severity::High,
+                                        title: format!(
+                                            "Google APIs SA ({ms}) holds {role}"
+                                        ),
+                                        detail: format!(
+                                            "{ms} holds {role} in {proj}, enabling Deployment Manager privilege escalation."
+                                        ),
+                                        remediation: Some(format!(
+                                            "gcloud projects remove-iam-policy-binding {proj} --member='{ms}' --role='{role}'"
+                                        )),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !any_ok {
+            if let Some(err) = last_err {
+                if let Some(s) = skip_on_perm(
+                    self.id(),
+                    self.name(),
+                    self.category(),
+                    self.blast_radius(),
+                    &err,
+                    "roles/serviceusage.serviceUsageViewer",
+                ) {
+                    return s;
+                }
+            }
+        }
+
+        finalize_findings(
+            self.id(),
+            self.name(),
+            self.category(),
+            self.blast_radius(),
+            findings,
+            "Deployment Manager is disabled and @cloudservices SA does not hold Editor/Owner",
+        )
+    }
+}
+
+// ============================================================================
+// GCP-35: Cloud Workflows Privileged Service Accounts
+// ============================================================================
+struct Gcp35CloudWorkflowsPrivilegedSa;
+
+#[async_trait]
+impl Check for Gcp35CloudWorkflowsPrivilegedSa {
+    fn id(&self) -> &'static str {
+        "GCP-35"
+    }
+    fn blast_radius(&self) -> BlastRadius {
+        BlastRadius::DryRunFirst
+    }
+    fn name(&self) -> &'static str {
+        "Cloud Workflows Privileged Service Accounts"
+    }
+    fn category(&self) -> &'static str {
+        "Compute & Serverless"
+    }
+    fn is_quick(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, ctx: &AuditContext) -> CheckResult {
+        let mut findings = Vec::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+
+        for proj in &ctx.projects {
+            let path = format!("v1/projects/{proj}/locations/-/workflows");
+            match ctx
+                .client
+                .get_paginated(&ctx.client.endpoints.workflows, &path, "workflows")
+                .await
+            {
+                Ok(wfs) => {
+                    any_ok = true;
+                    for wf in wfs {
+                        let wname = wf.get("name").and_then(|v| v.as_str()).unwrap_or("wf");
+                        let sa = wf
+                            .get("serviceAccount")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if sa.ends_with("-compute@developer.gserviceaccount.com")
+                            || sa.ends_with("@appspot.gserviceaccount.com")
+                        {
+                            findings.push(Finding {
+                                resource: wname.to_string(),
+                                severity: Severity::High,
+                                title: format!("Cloud Workflow uses default SA ({sa})"),
+                                detail: format!(
+                                    "Workflow {wname} executes as default service account {sa}."
+                                ),
+                                remediation: None,
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
+                Err(_) => {}
+            }
+        }
+
+        if !any_ok {
+            if let Some(err) = last_err {
+                if let Some(s) = skip_on_perm(
+                    self.id(),
+                    self.name(),
+                    self.category(),
+                    self.blast_radius(),
+                    &err,
+                    "roles/workflows.viewer",
+                ) {
+                    return s;
+                }
+            }
+        }
+
+        finalize_findings(
+            self.id(),
+            self.name(),
+            self.category(),
+            self.blast_radius(),
+            findings,
+            "All Cloud Workflows use dedicated least-privilege service accounts",
+        )
+    }
+}
+
+// ============================================================================
+// GCP-36: Active GCS HMAC Keys (SA-Key Policy Bypass)
+// ============================================================================
+struct Gcp36GcsHmacKeys;
+
+#[async_trait]
+impl Check for Gcp36GcsHmacKeys {
+    fn id(&self) -> &'static str {
+        "GCP-36"
+    }
+    fn blast_radius(&self) -> BlastRadius {
+        BlastRadius::DryRunFirst
+    }
+    fn name(&self) -> &'static str {
+        "Active GCS HMAC Keys (SA-Key Policy Bypass)"
+    }
+    fn category(&self) -> &'static str {
+        "IAM & Credentials"
+    }
+    fn is_quick(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, ctx: &AuditContext) -> CheckResult {
+        let mut findings = Vec::new();
+        let mut any_ok = false;
+        let mut last_err = None;
+        let now = Utc::now();
+
+        for proj in &ctx.projects {
+            let path = format!("storage/v1/projects/{proj}/hmacKeys");
+            match ctx
+                .client
+                .get_paginated(&ctx.client.endpoints.storage, &path, "items")
+                .await
+            {
+                Ok(keys) => {
+                    any_ok = true;
+                    for k in keys {
+                        if k.get("state").and_then(|v| v.as_str()) != Some("ACTIVE") {
+                            continue;
+                        }
+                        let access_id =
+                            k.get("accessId").and_then(|v| v.as_str()).unwrap_or("hmac");
+                        let sa = k
+                            .get("serviceAccountEmail")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        let age_days = k
+                            .get("timeCreated")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| (now - dt.with_timezone(&Utc)).num_days())
+                            .unwrap_or(0);
+                        findings.push(Finding {
+                            resource: format!("projects/{proj}/hmacKeys/{access_id}"),
+                            severity: if age_days > 90 {
+                                Severity::Critical
+                            } else {
+                                Severity::High
+                            },
+                            title: format!("Active GCS HMAC key ({age_days}d old) for {sa}"),
+                            detail: format!(
+                                "Active S3-compatible HMAC key {access_id} for {sa} bypasses iam.disableServiceAccountKeyCreation."
+                            ),
+                            remediation: Some(format!(
+                                "gcloud storage hmac update {access_id} --deactivate --project={proj}"
+                            )),
+                        });
+                    }
+                }
+                Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
+                Err(_) => {}
+            }
+        }
+
+        if !any_ok {
+            if let Some(err) = last_err {
+                if let Some(s) = skip_on_perm(
+                    self.id(),
+                    self.name(),
+                    self.category(),
+                    self.blast_radius(),
+                    &err,
+                    "roles/storage.hmacKeyAdmin or storage.hmacKeys.list",
+                ) {
+                    return s;
+                }
+            }
+        }
+
+        finalize_findings(
+            self.id(),
+            self.name(),
+            self.category(),
+            self.blast_radius(),
+            findings,
+            "No active GCS HMAC keys found",
         )
     }
 }

@@ -16,6 +16,7 @@ pub fn all_checks() -> Vec<Arc<dyn Check>> {
         Arc::new(Gws04ThirdPartyOAuthSprawl),
         Arc::new(Gws05AppPasswordsAndAutoForwarding),
         Arc::new(Gws06AdminAndLoginDrift),
+        Arc::new(Gws07GcpToWorkspaceDwdPivot),
     ]
 }
 
@@ -668,6 +669,137 @@ impl Check for Gws06AdminAndLoginDrift {
             self.name(),
             findings,
             "No anomalous Workspace admin or login behavioral drift detected",
+        )
+    }
+}
+
+// ============================================================================
+// GWS-07: GCP-to-Workspace Domain-Wide Delegation (DWD) Pivot
+// ============================================================================
+struct Gws07GcpToWorkspaceDwdPivot;
+
+#[async_trait]
+impl Check for Gws07GcpToWorkspaceDwdPivot {
+    fn id(&self) -> &'static str {
+        "GWS-07"
+    }
+    fn name(&self) -> &'static str {
+        "GCP-to-Workspace Domain-Wide Delegation (DWD) Pivot"
+    }
+    fn category(&self) -> &'static str {
+        "Google Workspace"
+    }
+    fn is_quick(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, ctx: &AuditContext) -> CheckResult {
+        // 1. Collect GCP Service Account oauth2ClientIds from audited projects
+        let mut sa_by_client_id: HashMap<String, String> = HashMap::new();
+        for proj in &ctx.projects {
+            if let Ok(accts) = ctx
+                .client
+                .get_paginated(
+                    &ctx.client.endpoints.iam,
+                    &format!("v1/projects/{proj}/serviceAccounts"),
+                    "accounts",
+                )
+                .await
+            {
+                for a in accts {
+                    let cid = a
+                        .get("oauth2ClientId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let email = a.get("email").and_then(|v| v.as_str()).unwrap_or("");
+                    if !cid.is_empty() && !email.is_empty() {
+                        sa_by_client_id.insert(cid.to_string(), email.to_string());
+                    }
+                }
+            }
+        }
+
+        if sa_by_client_id.is_empty() {
+            return CheckResult::pass(
+                self.id(),
+                self.name(),
+                self.category(),
+                self.blast_radius(),
+                "No GCP Service Account OAuth2 client IDs found to cross-reference",
+            );
+        }
+
+        // 2. Enumerate Workspace admins and inspect authorized OAuth tokens
+        let admins = match ctx
+            .client
+            .get_paginated(
+                &ctx.client.endpoints.admin,
+                "admin/directory/v1/users?customer=my_customer&query=isAdmin%3Dtrue",
+                "users",
+            )
+            .await
+        {
+            Ok(u) => u,
+            Err(e) => return skip_gws(self.id(), self.name(), &e),
+        };
+
+        let mut findings = Vec::new();
+        for admin in admins {
+            let admin_email = admin
+                .get("primaryEmail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if admin_email.is_empty() {
+                continue;
+            }
+            let tok_path = format!(
+                "admin/directory/v1/users/{}/tokens",
+                urlencoding::encode(admin_email)
+            );
+            if let Ok(tokens) = ctx
+                .client
+                .get_paginated(&ctx.client.endpoints.admin, &tok_path, "items")
+                .await
+            {
+                for tok in tokens {
+                    let cid = tok.get("clientId").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(sa_email) = sa_by_client_id.get(cid) {
+                        let scopes = tok
+                            .get("scopes")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let broad = scopes.iter().any(|s| {
+                            let st = s.as_str().unwrap_or("");
+                            st.contains("admin.directory")
+                                || st.contains("mail.google.com")
+                                || st.contains("drive")
+                        });
+                        if broad {
+                            findings.push(Finding {
+                                resource: format!("serviceAccount:{sa_email}"),
+                                severity: Severity::Critical,
+                                title: format!(
+                                    "GCP SA {sa_email} has Domain-Wide Delegation to Workspace"
+                                ),
+                                detail: format!(
+                                    "GCP SA {sa_email} (clientId {cid}) holds broad Workspace DWD scopes via {admin_email}."
+                                ),
+                                remediation: Some(format!(
+                                    "Review and restrict DWD scopes for clientId {cid} in Workspace Admin Console -> Security -> API Controls -> Domain-wide Delegation"
+                                )),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        finalize_gws(
+            self.id(),
+            self.name(),
+            findings,
+            "No GCP Service Accounts hold broad Workspace Domain-Wide Delegation scopes",
         )
     }
 }

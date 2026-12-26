@@ -29,7 +29,7 @@ gcpguard --org 123456789012
 # Include optional Google Workspace 2SV / session / OAuth / App-Password checks
 gcpguard --org 123456789012 --workspace
 
-# Full 30-check audit exported to Markdown
+# Full 36-check audit exported to Markdown
 gcpguard --profile full --format markdown --output audit.md
 
 # List all checks or re-verify specific checks
@@ -66,7 +66,7 @@ Findings: 1 CRITICAL | 0 HIGH | 0 MEDIUM | 0 LOW | 0 INFO
 
 ## Coverage
 
-### 30 Core GCP Checks
+### 36 Core GCP Checks
 | ID | Check | Profile |
 |---|---|---|
 | `GCP-01` | User-Managed Service Account JSON Keys | `quick` |
@@ -99,8 +99,14 @@ Findings: 1 CRITICAL | 0 HIGH | 0 MEDIUM | 0 LOW | 0 INFO
 | `GCP-28` | GCE Project Metadata (OS Login & Startup-Script Secrets) | `full` |
 | `GCP-29` | Pub/Sub Public Topics & Unauthenticated Push Endpoints | `full` |
 | `GCP-30` | Cloud DNS Public Zones Missing DNSSEC | `full` |
+| `GCP-31` | Custom IAM Role Privilege Escalation Permissions | `full` |
+| `GCP-32` | Cloud Scheduler Privileged SA & External Token Exfiltration | `full` |
+| `GCP-33` | API Gateway Privileged SA OIDC Minting | `full` |
+| `GCP-34` | Deployment Manager & `@cloudservices` Editor Pivot | `full` |
+| `GCP-35` | Cloud Workflows Privileged Service Accounts | `full` |
+| `GCP-36` | Active GCS HMAC Keys (SA-Key Policy Bypass) | `full` |
 
-### 6 Optional `--workspace` Checks
+### 7 Optional `--workspace` Checks
 | ID | Check |
 |---|---|
 | `GWS-01` | Admin FIDO2 / Phishing-Resistant 2SV |
@@ -109,6 +115,7 @@ Findings: 1 CRITICAL | 0 HIGH | 0 MEDIUM | 0 LOW | 0 INFO
 | `GWS-04` | Third-Party OAuth Token Sprawl |
 | `GWS-05` | App Passwords & External Auto-Forwarding |
 | `GWS-06` | Workspace Admin & Login Behavioral Drift (Reports API) |
+| `GWS-07` | GCP-to-Workspace Domain-Wide Delegation (DWD) Pivot |
 
 ## Required Read-Only Roles
 

@@ -36,6 +36,9 @@ pub struct ApiEndpoints {
     pub secretmanager: String,
     pub pubsub: String,
     pub dns: String,
+    pub cloudscheduler: String,
+    pub apigateway: String,
+    pub workflows: String,
 }
 
 impl Default for ApiEndpoints {
@@ -67,6 +70,9 @@ impl Default for ApiEndpoints {
             secretmanager: "https://secretmanager.googleapis.com".to_string(),
             pubsub: "https://pubsub.googleapis.com".to_string(),
             dns: "https://dns.googleapis.com".to_string(),
+            cloudscheduler: "https://cloudscheduler.googleapis.com".to_string(),
+            apigateway: "https://apigateway.googleapis.com".to_string(),
+            workflows: "https://workflows.googleapis.com".to_string(),
         }
     }
 }
@@ -100,7 +106,10 @@ impl ApiEndpoints {
             artifactregistry: base.clone(),
             secretmanager: base.clone(),
             pubsub: base.clone(),
-            dns: base,
+            dns: base.clone(),
+            cloudscheduler: base.clone(),
+            apigateway: base.clone(),
+            workflows: base,
         }
     }
 }

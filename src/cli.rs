@@ -44,7 +44,7 @@ pub struct Cli {
     #[arg(long, default_value_t = false, conflicts_with_all = ["project", "folder", "org"])]
     pub all: bool,
 
-    /// Check profile: quick (<30s top-10 checks) or full (all 30 GCP checks)
+    /// Check profile: quick (<30s top-10 checks) or full (all 36 GCP checks)
     #[arg(long, value_enum, default_value_t = ProfileArg::Quick)]
     pub profile: ProfileArg,
 
