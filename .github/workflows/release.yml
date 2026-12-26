@@ -2,6 +2,13 @@ name: Build and Release Binaries
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - 'Cargo.toml'
+      - 'src/**'
+      - 'build.rs'
+      - '.github/workflows/release.yml'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -10,29 +17,51 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  check-version:
+    name: Check Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      should_release: ${{ steps.ver.outputs.should_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine tag and whether release is needed
+        id: ver
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ver=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          tag="v${ver}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]] || ! git rev-parse "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Tag ${tag} already exists; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-linux:
     name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
+          - target: x86_64-unknown-linux-musl
             artifact_name: gcpguard-linux-x86_64
-            use_cross: true
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
             artifact_name: gcpguard-linux-aarch64
-            use_cross: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: gcpguard-darwin-arm64
-            use_cross: false
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: gcpguard-darwin-x86_64
-            use_cross: false
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,14 +71,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build static musl binary
         run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cargo install cross --version 0.2.5 --locked || true
-            cross build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
+          cargo install cross --version 0.2.5 --locked || true
+          cross build --release --target ${{ matrix.target }}
           cp target/${{ matrix.target }}/release/gcpguard ${{ matrix.artifact_name }}
 
       - name: Upload build artifact
@@ -58,10 +83,39 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
 
+  build-macos:
+    name: Build macOS (arm64 + x86_64)
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build macOS binaries
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/gcpguard gcpguard-darwin-arm64
+          cargo build --release --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/gcpguard gcpguard-darwin-x86_64
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-binaries
+          path: |
+            gcpguard-darwin-arm64
+            gcpguard-darwin-x86_64
+
   release:
-    name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    name: Publish GitHub Release (${{ needs.check-version.outputs.tag }})
+    needs: [check-version, build-linux, build-macos]
+    if: needs.check-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -77,6 +131,9 @@ jobs:
       - name: Upload Release Binaries & Checksums
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.check-version.outputs.tag }}
+          name: ${{ needs.check-version.outputs.tag }}
+          generate_release_notes: true
           files: |
             dist/gcpguard-*
             dist/SHA256SUMS.txt
