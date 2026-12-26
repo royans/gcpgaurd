@@ -24,7 +24,7 @@ pub enum FailOnArg {
 #[derive(Debug, Parser)]
 #[command(
     name = "gcpguard",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (built ", env!("GCPGUARD_BUILD_TIME"), ")"),
     about = "Fast, zero-dependency, 100% read-only GCP and optional Google Workspace security posture auditor"
 )]
 pub struct Cli {

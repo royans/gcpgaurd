@@ -66,8 +66,8 @@ pub fn render_terminal(report: &AuditReport, use_color: bool, all_findings: bool
 
     let mut out = String::new();
     out.push_str(&format!(
-        "{bold}gcpguard v{}{reset} — Read-Only GCP & Google Workspace Security Posture Auditor\n",
-        report.version
+        "{bold}gcpguard v{} (built {}){reset} — Read-Only GCP & Google Workspace Security Posture Auditor\n",
+        report.version, report.build_time
     ));
     out.push_str(&format!(
         "{dim}Repo: {} | Docs: {}{reset}\n",
@@ -165,6 +165,10 @@ pub fn render_terminal(report: &AuditReport, use_color: bool, all_findings: bool
 pub fn render_markdown(report: &AuditReport) -> String {
     let mut out = String::new();
     out.push_str("# gcpguard Security Posture Report\n\n");
+    out.push_str(&format!(
+        "- **Version:** `v{}` (built `{}`)\n",
+        report.version, report.build_time
+    ));
     out.push_str(&format!("- **Repository:** {}\n", report.repository));
     out.push_str(&format!("- **Check Reference:** {}\n", report.docs_url));
     out.push_str(&format!("- **Scope:** `{}`\n", report.scope));

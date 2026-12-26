@@ -42,6 +42,7 @@ pub fn capabilities_manifest() -> Value {
     json!({
         "tool": "gcpguard",
         "version": env!("CARGO_PKG_VERSION"),
+        "build_time": env!("GCPGUARD_BUILD_TIME"),
         "read_only": true,
         "zero_env_var": true,
         "exit_codes": {

@@ -293,6 +293,7 @@ pub struct ReportSummary {
 pub struct AuditReport {
     pub tool: String,
     pub version: String,
+    pub build_time: String,
     pub repository: String,
     pub docs_url: String,
     pub timestamp: String,

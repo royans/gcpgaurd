@@ -457,7 +457,9 @@ pub fn render_tripwire_terminal(report: &TripwireDiffReport, use_color: bool) ->
 
     let mut out = String::new();
     out.push_str(&format!(
-        "{bold}gcpguard tripwire{reset} — GCP Config Integrity & Change Detection\n"
+        "{bold}gcpguard tripwire v{} (built {}){reset} — GCP Config Integrity & Change Detection\n",
+        env!("CARGO_PKG_VERSION"),
+        env!("GCPGUARD_BUILD_TIME")
     ));
     out.push_str("Repo: https://github.com/royans/gcpgaurd | Docs: https://github.com/royans/gcpgaurd/blob/main/docs/ci-and-tripwire.md\n");
     out.push_str(&format!(

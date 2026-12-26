@@ -46,6 +46,19 @@ if [ -z "$STAGED_FILES" ]; then
     exit 0
 fi
 
+# Auto-increment patch version in Cargo.toml when code (src/ or build.rs) is committed
+if [ -f "Cargo.toml" ] && echo "$STAGED_FILES" | grep -qE '^(src/|build\.rs$)'; then
+    if ! git diff --cached Cargo.toml | grep -qE '^\+version[[:space:]]*='; then
+        cur_ver=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+        if [[ "$cur_ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            new_ver="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+            sed -i.bak -E "s/^version = \"${cur_ver}\"/version = \"${new_ver}\"/" Cargo.toml && rm -f Cargo.toml.bak
+            git add Cargo.toml
+            echo -e "${GREEN}[git-pre-commit] Auto-bumped version: ${cur_ver} -> ${new_ver}${NC}"
+        fi
+    fi
+fi
+
 # Auto-format staged Rust code with cargo fmt and re-stage
 if [ -f "Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
     if echo "$STAGED_FILES" | grep -q '\.rs$'; then
