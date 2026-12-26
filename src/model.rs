@@ -318,6 +318,8 @@ pub struct AuditReport {
     pub all_priorities: Vec<PriorityFinding>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_findings: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub suppressed_findings: usize,
     pub results: Vec<CheckResult>,
 }
 
@@ -326,6 +328,47 @@ fn is_zero(v: &usize) -> bool {
 }
 
 impl AuditReport {
+    pub fn apply_ignore_list(&mut self, ignore: &crate::ignore::IgnoreList) {
+        let mut suppressed = 0usize;
+        for r in &mut self.results {
+            let before = r.findings.len();
+            r.findings
+                .retain(|f| !ignore.is_ignored(&r.id, &f.resource));
+            suppressed += before - r.findings.len();
+            if before > 0 && r.findings.is_empty() && r.status != CheckStatus::Skipped {
+                r.status = CheckStatus::Pass;
+                r.summary = "All findings suppressed by ignore file".to_string();
+            }
+        }
+        self.all_priorities
+            .retain(|p| !ignore.is_ignored(&p.check_id, &p.resource));
+        self.top_priorities = self.all_priorities.iter().take(25).cloned().collect();
+        self.suppressed_findings += suppressed;
+
+        // Recompute summary counts after suppression
+        self.summary = ReportSummary {
+            total_checks: self.results.len(),
+            ..Default::default()
+        };
+        for r in &self.results {
+            match r.status {
+                CheckStatus::Pass => self.summary.passed += 1,
+                CheckStatus::Warn => self.summary.warned += 1,
+                CheckStatus::Fail => self.summary.failed += 1,
+                CheckStatus::Skipped => self.summary.skipped += 1,
+            }
+            for f in &r.findings {
+                match f.severity {
+                    Severity::Critical => self.summary.critical_findings += 1,
+                    Severity::High => self.summary.high_findings += 1,
+                    Severity::Medium => self.summary.medium_findings += 1,
+                    Severity::Low => self.summary.low_findings += 1,
+                    Severity::Info => self.summary.info_findings += 1,
+                }
+            }
+        }
+    }
+
     pub fn apply_filters(
         &mut self,
         only_failed: bool,

@@ -59,12 +59,24 @@ fn check_env_map(
     env_map: &serde_json::Map<String, Value>,
     findings: &mut Vec<Finding>,
 ) {
+    let benign_suffixes = [
+        "_URL", "_URI", "_HOST", "_TTL", "_EXPIRY", "_TIMEOUT", "_LENGTH", "_COUNT", "_NAME",
+        "_PATH", "_ID", "_ENABLED", "_MODE", "_TYPE", "_HEADER", "_TOKENS",
+    ];
     for (var_name, val_v) in env_map {
         let val = val_v.as_str().unwrap_or("");
-        let name_suspect = var_name.ends_with("_API_KEY")
-            || var_name.ends_with("_SECRET")
-            || var_name.contains("PASSWORD")
-            || var_name.contains("TOKEN");
+        let upper = var_name.to_uppercase();
+        let is_benign_name =
+            upper == "MAX_TOKENS" || benign_suffixes.iter().any(|suf| upper.ends_with(suf));
+        let name_suspect = !is_benign_name
+            && (upper.ends_with("_API_KEY")
+                || upper.ends_with("_SECRET")
+                || upper.contains("PASSWORD")
+                || upper.contains("TOKEN"));
+        let val_is_non_secret_literal = val.eq_ignore_ascii_case("true")
+            || val.eq_ignore_ascii_case("false")
+            || val.chars().all(|c| c.is_ascii_digit() || c == '.')
+            || val.len() < 8;
         let val_suspect = val.starts_with("AIzaSy")
             || val.contains("BEGIN PRIVATE KEY")
             || val.starts_with("ghp_")
@@ -79,7 +91,7 @@ fn check_env_map(
                 || val.starts_with("mysql://")
                 || val.starts_with("mongodb+srv://"))
                 && val.contains('@'));
-        if (name_suspect && !val.is_empty()) || val_suspect {
+        if (name_suspect && !val.is_empty() && !val_is_non_secret_literal) || val_suspect {
             findings.push(Finding {
                 resource: resource.to_string(),
                 severity: Severity::Critical,
@@ -558,7 +570,7 @@ impl Check for Gcp02OrgPolicies {
         let mut any_readable = false;
 
         for (constraint, sev) in constraints {
-            let path = format!("v2/{parent}/policies/{constraint}");
+            let path = format!("v2/{parent}/policies/{constraint}:getEffectivePolicy");
             match ctx
                 .client
                 .get_json(&ctx.client.endpoints.orgpolicy, &path)
@@ -573,7 +585,15 @@ impl Check for Gcp02OrgPolicies {
                         .map(|rules| {
                             rules.iter().any(|rule| {
                                 rule.get("enforce").and_then(|v| v.as_bool()) == Some(true)
-                                    || rule.get("values").is_some()
+                                    || rule.get("denyAll").and_then(|v| v.as_bool()) == Some(true)
+                                    || rule
+                                        .get("values")
+                                        .and_then(|v| {
+                                            v.get("allowedValues").or_else(|| v.get("deniedValues"))
+                                        })
+                                        .and_then(|a| a.as_array())
+                                        .map(|a| !a.is_empty())
+                                        .unwrap_or(false)
                             })
                         })
                         .unwrap_or(false);
@@ -768,15 +788,58 @@ impl Check for Gcp03PublicExposure {
                         )
                         .await
                     {
-                        let s = iam.to_string();
-                        if s.contains("allUsers") || s.contains("allAuthenticatedUsers") {
+                        let mut public_roles: Vec<&str> = Vec::new();
+                        if let Some(bindings) = iam.get("bindings").and_then(|v| v.as_array()) {
+                            for b_item in bindings {
+                                let role =
+                                    b_item.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                                let has_pub = b_item
+                                    .get("members")
+                                    .and_then(|v| v.as_array())
+                                    .map(|ms| {
+                                        ms.iter().any(|m| {
+                                            matches!(
+                                                m.as_str(),
+                                                Some("allUsers") | Some("allAuthenticatedUsers")
+                                            )
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if has_pub {
+                                    public_roles.push(role);
+                                }
+                            }
+                        } else {
+                            let s = iam.to_string();
+                            if s.contains("allUsers") || s.contains("allAuthenticatedUsers") {
+                                public_roles.push("unknown");
+                            }
+                        }
+                        if !public_roles.is_empty() {
+                            let is_static_site = b.get("website").is_some()
+                                && public_roles.iter().all(|r| {
+                                    *r == "roles/storage.objectViewer"
+                                        || *r == "roles/storage.legacyObjectReader"
+                                });
                             let res = format!("gs://{name}");
                             ctx.record_public_endpoint(res.clone()).await;
                             findings.push(Finding {
                                 resource: res,
-                                severity: Severity::Critical,
-                                title: "GCS bucket grants public access".to_string(),
-                                detail: format!("Bucket gs://{name} grants allUsers/allAuthenticatedUsers."),
+                                severity: if is_static_site {
+                                    Severity::Medium
+                                } else {
+                                    Severity::Critical
+                                },
+                                title: if is_static_site {
+                                    "Public static-website GCS bucket (verify no private objects)"
+                                        .to_string()
+                                } else {
+                                    "GCS bucket grants public access".to_string()
+                                },
+                                detail: format!(
+                                    "Bucket gs://{name} grants allUsers/allAuthenticatedUsers (roles: {}).",
+                                    public_roles.join(", ")
+                                ),
                                 remediation: Some(format!(
                                     "gcloud storage buckets update gs://{name} --public-access-prevention"
                                 )),
@@ -807,15 +870,56 @@ impl Check for Gcp03PublicExposure {
                             )
                             .await
                         {
-                            let s = iam.to_string();
-                            if s.contains("allUsers") || s.contains("allAuthenticatedUsers") {
+                            let mut public_roles: Vec<&str> = Vec::new();
+                            if let Some(bindings) = iam.get("bindings").and_then(|v| v.as_array()) {
+                                for b_item in bindings {
+                                    let role =
+                                        b_item.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                                    let has_pub = b_item
+                                        .get("members")
+                                        .and_then(|v| v.as_array())
+                                        .map(|ms| {
+                                            ms.iter().any(|m| {
+                                                matches!(
+                                                    m.as_str(),
+                                                    Some("allUsers")
+                                                        | Some("allAuthenticatedUsers")
+                                                )
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    if has_pub {
+                                        public_roles.push(role);
+                                    }
+                                }
+                            } else {
+                                let s = iam.to_string();
+                                if s.contains("allUsers") || s.contains("allAuthenticatedUsers") {
+                                    public_roles.push("unknown");
+                                }
+                            }
+                            if !public_roles.is_empty() {
+                                let invoker_only = public_roles.iter().all(|r| {
+                                    *r == "roles/run.invoker"
+                                        || *r == "roles/cloudfunctions.invoker"
+                                });
                                 ctx.record_public_endpoint(svc_name.to_string()).await;
                                 findings.push(Finding {
                                     resource: svc_name.to_string(),
-                                    severity: Severity::Critical,
-                                    title: "Cloud Run service grants public access".to_string(),
+                                    severity: if invoker_only {
+                                        Severity::Medium
+                                    } else {
+                                        Severity::Critical
+                                    },
+                                    title: if invoker_only {
+                                        "Publicly invokable Cloud Run/Functions endpoint (verify intentional)"
+                                            .to_string()
+                                    } else {
+                                        "Cloud Run service grants public access".to_string()
+                                    },
                                     detail: format!(
-                                        "Service {svc_name} grants allUsers/allAuthenticatedUsers."
+                                        "Service {svc_name} grants allUsers/allAuthenticatedUsers (roles: {}).",
+                                        public_roles.join(", ")
                                     ),
                                     remediation: None,
                                 });
@@ -978,7 +1082,10 @@ impl Check for Gcp04ExternalPrincipals {
                 (Some(dom), Some(val)) => val
                     .split('@')
                     .next_back()
-                    .map(|d| d != dom)
+                    .map(|d| {
+                        let d_low = d.to_lowercase();
+                        d_low != *dom && !ctx.trusted_domains.iter().any(|td| td == &d_low)
+                    })
                     .unwrap_or(false),
                 _ => false,
             };
@@ -1370,6 +1477,10 @@ impl Check for Gcp06AiWithoutBudget {
             };
 
             let proj_ref = format!("projects/{proj}");
+            let proj_num_ref = ctx
+                .project_numbers
+                .get(proj)
+                .map(|n| format!("projects/{n}"));
             let applicable: Vec<&Value> = budgets
                 .iter()
                 .filter(|b| {
@@ -1380,9 +1491,17 @@ impl Check for Gcp06AiWithoutBudget {
                     match projs {
                         None => true,
                         Some(arr) if arr.is_empty() => true,
-                        Some(arr) => arr
-                            .iter()
-                            .any(|v| v.as_str().map(|s| s == proj_ref).unwrap_or(false)),
+                        Some(arr) => arr.iter().any(|v| {
+                            v.as_str()
+                                .map(|s| {
+                                    s == proj_ref
+                                        || proj_num_ref
+                                            .as_deref()
+                                            .map(|nr| s == nr)
+                                            .unwrap_or(false)
+                                })
+                                .unwrap_or(false)
+                        }),
                     }
                 })
                 .collect();
@@ -1463,9 +1582,14 @@ impl Check for Gcp06AiWithoutBudget {
             let budgets_desc = budget_summaries.join("; ");
 
             if !has_pubsub_killswitch {
+                let sev = if has_ai || !compute_enabled.is_empty() {
+                    Severity::Medium
+                } else {
+                    Severity::Low
+                };
                 findings.push(Finding {
                     resource: format!("projects/{proj}"),
-                    severity: Severity::Medium,
+                    severity: sev,
                     title: if has_ai {
                         "Gemini/AI & high-spend APIs have alert-only budget (no auto-cap kill-switch)"
                             .to_string()
@@ -2190,7 +2314,7 @@ impl Check for Gcp12SevenDayAbuseTriage {
     async fn run(&self, ctx: &AuditContext) -> CheckResult {
         let since = (Utc::now() - Duration::days(7)).to_rfc3339();
         let filter = format!(
-            "logName:\"cloudaudit.googleapis.com%2Factivity\" AND timestamp>=\"{since}\" AND protoPayload.methodName:(\"CreateServiceAccountKey\" OR \"UploadServiceAccountKey\" OR \"UpdateProjectBillingInfo\" OR \"EnableService\" OR \"BatchEnableServices\" OR \"DestroyCryptoKeyVersion\" OR \"CreateWorkloadIdentityPoolProvider\" OR \"SetIamPolicy\" OR \"CreateKey\")"
+            "logName:\"cloudaudit.googleapis.com%2Factivity\" AND timestamp>=\"{since}\" AND protoPayload.methodName:(\"CreateServiceAccountKey\" OR \"UploadServiceAccountKey\" OR \"UpdateProjectBillingInfo\" OR \"EnableService\" OR \"BatchEnableServices\" OR \"DestroyCryptoKeyVersion\" OR \"CreateWorkloadIdentityPoolProvider\" OR \"SetIamPolicy\" OR \"ApiKeys.CreateKey\")"
         );
         let res_names: Vec<String> = if ctx.scope == Scope::All {
             ctx.projects
@@ -2218,6 +2342,8 @@ impl Check for Gcp12SevenDayAbuseTriage {
             .await
         {
             Ok(entries) => {
+                // Deduplicate by (actor, method) -> (count, last_ip, any_ioc_hit)
+                let mut grouped: HashMap<(String, String), (usize, String, bool)> = HashMap::new();
                 for entry in entries {
                     let method = entry
                         .pointer("/protoPayload/methodName")
@@ -2235,36 +2361,114 @@ impl Check for Gcp12SevenDayAbuseTriage {
                             continue;
                         }
                     }
+                    // Narrow SetIamPolicy to privileged/public additions when delta/bindings are present
+                    if method.contains("SetIamPolicy") {
+                        let deltas = entry
+                            .pointer("/protoPayload/serviceData/policyDelta/bindingDeltas")
+                            .and_then(|v| v.as_array());
+                        let req_bindings = entry
+                            .pointer("/protoPayload/request/policy/bindings")
+                            .and_then(|v| v.as_array());
+                        let is_risky_iam = if let Some(d_arr) = deltas {
+                            d_arr.iter().any(|d| {
+                                let action = d.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                                let role = d.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                                let member = d.get("member").and_then(|v| v.as_str()).unwrap_or("");
+                                action == "ADD"
+                                    && (member == "allUsers"
+                                        || member == "allAuthenticatedUsers"
+                                        || member.ends_with("@gmail.com")
+                                        || matches!(
+                                            role,
+                                            "roles/owner"
+                                                | "roles/editor"
+                                                | "roles/iam.securityAdmin"
+                                                | "roles/resourcemanager.organizationAdmin"
+                                        ))
+                            })
+                        } else if let Some(b_arr) = req_bindings {
+                            b_arr.iter().any(|b| {
+                                let role = b.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                                let members = b
+                                    .get("members")
+                                    .and_then(|v| v.as_array())
+                                    .map(|m| {
+                                        m.iter().any(|x| {
+                                            let ms = x.as_str().unwrap_or("");
+                                            ms == "allUsers"
+                                                || ms == "allAuthenticatedUsers"
+                                                || ms.ends_with("@gmail.com")
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                members
+                                    || matches!(
+                                        role,
+                                        "roles/owner"
+                                            | "roles/editor"
+                                            | "roles/iam.securityAdmin"
+                                            | "roles/resourcemanager.organizationAdmin"
+                                    )
+                            })
+                        } else {
+                            true
+                        };
+                        if !is_risky_iam {
+                            continue;
+                        }
+                    }
 
                     let actor = entry
                         .pointer("/protoPayload/authenticationInfo/principalEmail")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("unknown");
+                        .unwrap_or("unknown")
+                        .to_string();
                     let ip = entry
                         .pointer("/protoPayload/requestMetadata/callerIp")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                        .unwrap_or("")
+                        .to_string();
                     let ioc_hit = ctx
                         .ioc_feed
                         .as_ref()
-                        .map(|f| f.match_ip(ip))
+                        .map(|f| f.match_ip(&ip))
                         .unwrap_or(false);
 
+                    let ent = grouped.entry((actor, method.to_string())).or_insert((
+                        0,
+                        ip.clone(),
+                        false,
+                    ));
+                    ent.0 += 1;
+                    if !ip.is_empty() {
+                        ent.1 = ip;
+                    }
+                    if ioc_hit {
+                        ent.2 = true;
+                    }
+                }
+
+                for ((actor, method), (count, ip, ioc_hit)) in grouped {
                     let sev = if ioc_hit {
                         Severity::Critical
                     } else {
                         Severity::High
                     };
+                    let count_note = if count > 1 {
+                        format!(" ({count} events in 7d)")
+                    } else {
+                        String::new()
+                    };
                     findings.push(Finding {
                         resource: format!("auditLog:{method}"),
                         severity: sev,
                         title: if ioc_hit {
-                            format!("IOC IP {ip} executed {method}")
+                            format!("IOC IP {ip} executed {method}{count_note}")
                         } else {
-                            format!("High-risk control-plane event: {method}")
+                            format!("High-risk control-plane event: {method}{count_note}")
                         },
                         detail: format!(
-                            "Actor {actor} (IP: {ip}) invoked {method} in the last 7 days."
+                            "Actor {actor} (IP: {ip}) invoked {method} in the last 7 days{count_note}."
                         ),
                         remediation: Some(format!(
                             "gcloud logging read 'protoPayload.methodName:\"{method}\"' --freshness=7d"
@@ -2459,22 +2663,28 @@ impl Check for Gcp14CloudRunImagesAndEgress {
                                 || lower.contains("cliproxyapi")
                                 || lower.contains("cpamp");
                             let registry_host = img.split('/').next().unwrap_or("");
-                            let is_trusted_host = registry_host == "gcr.io"
+                            let is_official_google = img.starts_with("us-docker.pkg.dev/cloudrun/")
+                                || img.starts_with("gcr.io/cloudrun/")
+                                || img.starts_with("gcr.io/google-containers/")
+                                || ctx.trusted_registries.iter().any(|p| img.starts_with(p));
+                            let is_trusted_host = is_official_google
+                                || registry_host == "gcr.io"
                                 || registry_host.ends_with(".gcr.io")
                                 || registry_host.ends_with(".pkg.dev");
-                            let is_trusted_registry = if registry_host.ends_with(".pkg.dev")
+                            let is_cross_project_ar = !is_official_google
+                                && registry_host.ends_with(".pkg.dev")
                                 && !ctx.projects.is_empty()
-                            {
-                                let ar_proj = img.split('/').nth(1).unwrap_or("");
-                                is_trusted_host && ctx.projects.iter().any(|p| p == ar_proj)
-                            } else {
-                                is_trusted_host
-                            };
-                            if ioc_hit || proxy_hit || !is_trusted_registry {
+                                && {
+                                    let ar_proj = img.split('/').nth(1).unwrap_or("");
+                                    !ctx.projects.iter().any(|p| p == ar_proj)
+                                };
+                            if ioc_hit || proxy_hit || !is_trusted_host || is_cross_project_ar {
                                 findings.push(Finding {
                                     resource: svc_name.to_string(),
                                     severity: if ioc_hit || proxy_hit {
                                         Severity::Critical
+                                    } else if is_cross_project_ar {
+                                        Severity::Low
                                     } else {
                                         Severity::High
                                     },
@@ -2482,14 +2692,16 @@ impl Check for Gcp14CloudRunImagesAndEgress {
                                         format!("IOC-matched Cloud Run image: {img}")
                                     } else if proxy_hit {
                                         format!("Known proxy/relay Cloud Run image: {img}")
+                                    } else if is_cross_project_ar {
+                                        format!("Cloud Run image from external Artifact Registry project: {img}")
                                     } else {
                                         format!("Untrusted public Cloud Run image: {img}")
                                     },
                                     detail: format!(
-                                        "Cloud Run service {svc_name} uses image {img} outside Artifact Registry / GCR."
+                                        "Cloud Run service {svc_name} uses image {img} outside trusted Artifact Registry / GCR."
                                     ),
                                     remediation: Some(format!(
-                                        "Mirror and deploy {img} from Artifact Registry (*-docker.pkg.dev)"
+                                        "Mirror and deploy {img} from Artifact Registry (*-docker.pkg.dev) or pass --trusted-registries"
                                     )),
                                 });
                             }
@@ -2500,14 +2712,14 @@ impl Check for Gcp14CloudRunImagesAndEgress {
                         if !has_vpc_access && ingress != "INGRESS_TRAFFIC_INTERNAL_ONLY" {
                             findings.push(Finding {
                                 resource: svc_name.to_string(),
-                                severity: Severity::Medium,
+                                severity: Severity::Low,
                                 title: "Cloud Run service missing Direct VPC Egress / Cloud NAT"
                                     .to_string(),
                                 detail: format!(
                                     "Service {svc_name} has no vpcAccess configured for egress control."
                                 ),
                                 remediation: Some(format!(
-                                    "gcloud run services update {} --vpc-egress=all-traffic --network=default --subnet=default",
+                                    "gcloud run services update {} --vpc-egress=all-traffic --network=<VPC> --subnet=<SUBNET>",
                                     svc_name.rsplit('/').next().unwrap_or(svc_name)
                                 )),
                             });
@@ -2892,6 +3104,35 @@ impl Check for Gcp17BehavioralAnomalyDrift {
             }
         };
 
+        let ip_prefix = |ip: &str| -> String {
+            let parts: Vec<&str> = ip.split('.').collect();
+            if parts.len() == 4 {
+                format!("{}.{}.{}", parts[0], parts[1], parts[2])
+            } else {
+                ip.to_string()
+            }
+        };
+        let is_internal_or_service_agent = |actor: &str, ip: &str| -> bool {
+            ip == "private"
+                || ip == "gce-internal-ip"
+                || actor.contains("@gcp-sa-")
+                || actor.ends_with("@cloudservices.gserviceaccount.com")
+                || actor.ends_with("@container-engine-robot.iam.gserviceaccount.com")
+        };
+        let is_sensitive_method = |method: &str| -> bool {
+            method.contains("Iam")
+                || method.contains("Key")
+                || method.contains("Billing")
+                || method.contains("EnableService")
+                || method.contains("Firewall")
+                || method.contains("Kms")
+                || method.contains("CryptoKey")
+                || method.contains("WorkloadIdentity")
+                || method.contains("OrgPolicy")
+                || method.contains("SetMetadata")
+                || method.contains("Sink")
+        };
+
         let mut base_actors: HashSet<String> = HashSet::new();
         let mut base_ips: HashSet<String> = HashSet::new();
         let mut base_regions: HashSet<String> = HashSet::new();
@@ -2917,7 +3158,9 @@ impl Check for Gcp17BehavioralAnomalyDrift {
                 .pointer("/protoPayload/requestMetadata/callerIp")
                 .and_then(|v| v.as_str())
             {
-                base_ips.insert(ip.to_string());
+                if ip != "private" && ip != "gce-internal-ip" {
+                    base_ips.insert(ip_prefix(ip));
+                }
             }
             if let Some(loc) = e
                 .pointer("/resource/labels/location")
@@ -2928,6 +3171,11 @@ impl Check for Gcp17BehavioralAnomalyDrift {
         }
 
         let mut findings = Vec::new();
+        let mut seen_ip: HashSet<(String, String)> = HashSet::new();
+        let mut seen_actor: HashSet<String> = HashSet::new();
+        let mut seen_region: HashSet<String> = HashSet::new();
+        let mut seen_ua: HashSet<(String, String)> = HashSet::new();
+
         for e in &recent_entries {
             let actor = e
                 .pointer("/protoPayload/authenticationInfo/principalEmail")
@@ -2965,7 +3213,21 @@ impl Check for Gcp17BehavioralAnomalyDrift {
                     detail: format!("Actor {actor} invoked {method} from IOC IP {ip}."),
                     remediation: None,
                 });
-            } else if !ip.is_empty() && !base_ips.is_empty() && !base_ips.contains(ip) {
+                continue;
+            }
+
+            if is_internal_or_service_agent(actor, ip) {
+                continue;
+            }
+
+            let sensitive = is_sensitive_method(method);
+            let pref = ip_prefix(ip);
+            if sensitive
+                && !ip.is_empty()
+                && !base_ips.is_empty()
+                && !base_ips.contains(&pref)
+                && seen_ip.insert((actor.to_string(), pref))
+            {
                 findings.push(Finding {
                     resource: format!("ip:{ip}"),
                     severity: Severity::Medium,
@@ -2975,7 +3237,11 @@ impl Check for Gcp17BehavioralAnomalyDrift {
                 });
             }
 
-            if !base_actors.is_empty() && !base_actors.contains(actor) {
+            if sensitive
+                && !base_actors.is_empty()
+                && !base_actors.contains(actor)
+                && seen_actor.insert(actor.to_string())
+            {
                 findings.push(Finding {
                     resource: format!("actor:{actor}"),
                     severity: Severity::High,
@@ -2991,7 +3257,11 @@ impl Check for Gcp17BehavioralAnomalyDrift {
                 });
             }
 
-            if !loc.is_empty() && !base_regions.is_empty() && !base_regions.contains(loc) {
+            if !loc.is_empty()
+                && !base_regions.is_empty()
+                && !base_regions.contains(loc)
+                && seen_region.insert(loc.to_string())
+            {
                 findings.push(Finding {
                     resource: format!("region:{loc}"),
                     severity: Severity::Medium,
@@ -3006,7 +3276,7 @@ impl Check for Gcp17BehavioralAnomalyDrift {
             let non_std_ua = ua.contains("curl")
                 || ua.contains("python-requests")
                 || ua.contains("Go-http-client");
-            if non_std_ua {
+            if non_std_ua && seen_ua.insert((actor.to_string(), ua.to_string())) {
                 if let Some(known_uas) = base_uas.get(actor) {
                     if !known_uas.contains(ua) {
                         findings.push(Finding {
@@ -3596,8 +3866,10 @@ impl Check for Gcp22CloudSqlAndBigQuery {
                             .pointer("/settings/ipConfiguration/sslMode")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        let unencrypted_allowed =
-                            !require_ssl || ssl_mode == "ALLOW_UNENCRYPTED_AND_ENCRYPTED";
+                        let ssl_enforced = ssl_mode == "ENCRYPTED_ONLY"
+                            || ssl_mode == "TRUSTED_CLIENT_CERTIFICATE_REQUIRED"
+                            || (ssl_mode.is_empty() && require_ssl);
+                        let unencrypted_allowed = !ssl_enforced;
                         if open_net || unencrypted_allowed {
                             findings.push(Finding {
                                 resource: format!("projects/{proj}/instances/{name}"),

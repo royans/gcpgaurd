@@ -3,6 +3,7 @@ use crate::client::GcpClient;
 use crate::ioc::IocFeed;
 use crate::model::{Profile, Scope};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -17,7 +18,10 @@ pub struct AuditContext {
     pub save_baseline: Option<PathBuf>,
     pub diff_baseline: Option<PathBuf>,
     pub projects: Vec<String>,
+    pub project_numbers: HashMap<String, String>,
     pub orgs: Vec<String>,
+    pub trusted_domains: Vec<String>,
+    pub trusted_registries: Vec<String>,
     pub snapshot: Arc<Mutex<PostureSnapshot>>,
 }
 
@@ -33,7 +37,7 @@ impl AuditContext {
         save_baseline: Option<PathBuf>,
         diff_baseline: Option<PathBuf>,
     ) -> Self {
-        let (projects, orgs) = resolve_scope(&client, &scope).await;
+        let (projects, project_numbers, orgs) = resolve_scope(&client, &scope).await;
         let snapshot = Arc::new(Mutex::new(PostureSnapshot::new(&scope)));
         Self {
             client,
@@ -45,9 +49,30 @@ impl AuditContext {
             save_baseline,
             diff_baseline,
             projects,
+            project_numbers,
             orgs,
+            trusted_domains: Vec::new(),
+            trusted_registries: Vec::new(),
             snapshot,
         }
+    }
+
+    pub fn with_trusted_domains(mut self, domains: Vec<String>) -> Self {
+        self.trusted_domains = domains
+            .into_iter()
+            .map(|d| d.trim().to_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_trusted_registries(mut self, registries: Vec<String>) -> Self {
+        self.trusted_registries = registries
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        self
     }
 
     pub async fn record_iam_binding(&self, binding: String) {
@@ -71,15 +96,38 @@ impl AuditContext {
     }
 }
 
-async fn resolve_scope(client: &GcpClient, scope: &Scope) -> (Vec<String>, Vec<String>) {
+async fn resolve_scope(
+    client: &GcpClient,
+    scope: &Scope,
+) -> (Vec<String>, HashMap<String, String>, Vec<String>) {
+    let mut project_numbers = HashMap::new();
     match scope {
-        Scope::Project(id) => (vec![id.clone()], Vec::new()),
+        Scope::Project(id) => {
+            if let Ok(p) = client
+                .get_json(
+                    &client.endpoints.cloudresourcemanager,
+                    &format!("v3/projects/{id}"),
+                )
+                .await
+            {
+                if let Some(num) = p
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .and_then(|n| n.strip_prefix("projects/"))
+                {
+                    project_numbers.insert(id.clone(), num.to_string());
+                }
+            }
+            (vec![id.clone()], project_numbers, Vec::new())
+        }
         Scope::Org(id) => (
-            resolve_folder_or_org_projects(client, scope).await,
+            resolve_folder_or_org_projects(client, scope, &mut project_numbers).await,
+            project_numbers,
             vec![id.clone()],
         ),
         Scope::Folder(_) => (
-            resolve_folder_or_org_projects(client, scope).await,
+            resolve_folder_or_org_projects(client, scope, &mut project_numbers).await,
+            project_numbers,
             Vec::new(),
         ),
         Scope::All => {
@@ -102,46 +150,57 @@ async fn resolve_scope(client: &GcpClient, scope: &Scope) -> (Vec<String>, Vec<S
             orgs.sort();
             orgs.dedup();
 
-            let mut projects: Vec<String> = client
+            let mut projects: Vec<String> = Vec::new();
+            let v3_projs = client
                 .get_paginated(
                     &client.endpoints.cloudresourcemanager,
                     "v3/projects:search?query=lifecycleState%3AACTIVE",
                     "projects",
                 )
                 .await
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|p| {
-                    p.get("projectId")
+                .unwrap_or_default();
+            for p in &v3_projs {
+                if let Some(pid) = p.get("projectId").and_then(|v| v.as_str()) {
+                    projects.push(pid.to_string());
+                    if let Some(num) = p
+                        .get("name")
                         .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .collect();
+                        .and_then(|n| n.strip_prefix("projects/"))
+                    {
+                        project_numbers.insert(pid.to_string(), num.to_string());
+                    }
+                }
+            }
             if projects.is_empty() {
-                projects = client
+                let v1_projs = client
                     .get_paginated(
                         &client.endpoints.cloudresourcemanager,
                         "v1/projects?filter=lifecycleState%3AACTIVE",
                         "projects",
                     )
                     .await
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|p| {
-                        p.get("projectId")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .collect();
+                    .unwrap_or_default();
+                for p in &v1_projs {
+                    if let Some(pid) = p.get("projectId").and_then(|v| v.as_str()) {
+                        projects.push(pid.to_string());
+                        if let Some(num) = p.get("projectNumber").and_then(|v| v.as_str()) {
+                            project_numbers.insert(pid.to_string(), num.to_string());
+                        }
+                    }
+                }
             }
             projects.sort();
             projects.dedup();
-            (projects, orgs)
+            (projects, project_numbers, orgs)
         }
     }
 }
 
-async fn resolve_folder_or_org_projects(client: &GcpClient, scope: &Scope) -> Vec<String> {
+async fn resolve_folder_or_org_projects(
+    client: &GcpClient,
+    scope: &Scope,
+    project_numbers: &mut HashMap<String, String>,
+) -> Vec<String> {
     let cai_path = format!(
         "v1/{}:searchAllResources?assetTypes=cloudresourcemanager.googleapis.com/Project",
         scope.resource_name()
@@ -150,7 +209,19 @@ async fn resolve_folder_or_org_projects(client: &GcpClient, scope: &Scope) -> Ve
         .get_paginated(&client.endpoints.cloudasset, &cai_path, "results")
         .await
     {
-        let mut ids: Vec<String> = results.iter().filter_map(extract_project_id).collect();
+        let mut ids: Vec<String> = Vec::new();
+        for asset in &results {
+            if let Some(pid) = extract_project_id(asset) {
+                if let Some(num) = asset
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .and_then(|p| p.strip_prefix("projects/"))
+                {
+                    project_numbers.insert(pid.clone(), num.to_string());
+                }
+                ids.push(pid);
+            }
+        }
         if !ids.is_empty() {
             ids.sort();
             ids.dedup();
@@ -167,14 +238,19 @@ async fn resolve_folder_or_org_projects(client: &GcpClient, scope: &Scope) -> Ve
         )
         .await
     {
-        let mut ids: Vec<String> = results
-            .iter()
-            .filter_map(|p| {
-                p.get("projectId")
+        let mut ids: Vec<String> = Vec::new();
+        for p in &results {
+            if let Some(pid) = p.get("projectId").and_then(|v| v.as_str()) {
+                ids.push(pid.to_string());
+                if let Some(num) = p
+                    .get("name")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
-            .collect();
+                    .and_then(|n| n.strip_prefix("projects/"))
+                {
+                    project_numbers.insert(pid.to_string(), num.to_string());
+                }
+            }
+        }
         ids.sort();
         ids.dedup();
         return ids;

@@ -4,6 +4,7 @@ pub mod checks;
 pub mod cli;
 pub mod client;
 pub mod context;
+pub mod ignore;
 pub mod ioc;
 pub mod mcp;
 pub mod model;

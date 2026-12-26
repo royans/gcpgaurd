@@ -230,6 +230,47 @@ impl Check for Gcp24VpcFirewallExposure {
         let mut last_err = None;
 
         for proj in &ctx.projects {
+            // Best-effort check: are there any running VMs with external IPs in this project?
+            let has_exposed_vm = match ctx
+                .client
+                .get_json(
+                    &ctx.client.endpoints.compute,
+                    &format!("compute/v1/projects/{proj}/aggregated/instances"),
+                )
+                .await
+            {
+                Ok(val) => val
+                    .get("items")
+                    .and_then(|v| v.as_object())
+                    .map(|items| {
+                        items.values().any(|zv| {
+                            zv.get("instances")
+                                .and_then(|v| v.as_array())
+                                .map(|insts| {
+                                    insts.iter().any(|inst| {
+                                        inst.get("status").and_then(|v| v.as_str())
+                                            == Some("RUNNING")
+                                            && inst
+                                                .get("networkInterfaces")
+                                                .and_then(|v| v.as_array())
+                                                .map(|nis| {
+                                                    nis.iter().any(|ni| {
+                                                        ni.get("accessConfigs")
+                                                            .and_then(|v| v.as_array())
+                                                            .map(|a| !a.is_empty())
+                                                            .unwrap_or(false)
+                                                    })
+                                                })
+                                                .unwrap_or(false)
+                                    })
+                                })
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(true),
+                Err(_) => true,
+            };
+
             let path = format!("compute/v1/projects/{proj}/global/firewalls");
             match ctx
                 .client
@@ -281,10 +322,15 @@ impl Check for Gcp24VpcFirewallExposure {
                             })
                         });
                         if risky {
+                            let (sev, suffix) = if has_exposed_vm {
+                                (Severity::Critical, "")
+                            } else {
+                                (Severity::Medium, " (no running VMs with external IP)")
+                            };
                             findings.push(Finding {
                                 resource: format!("projects/{proj}/global/firewalls/{fw_name}"),
-                                severity: Severity::Critical,
-                                title: format!("Firewall {fw_name} exposes management/DB ports to 0.0.0.0/0"),
+                                severity: sev,
+                                title: format!("Firewall {fw_name} exposes management/DB ports to 0.0.0.0/0{suffix}"),
                                 detail: format!("Ingress rule {fw_name} allows 0.0.0.0/0 or ::/0 on all or sensitive ports."),
                                 remediation: Some(format!(
                                     "gcloud compute firewall-rules update {fw_name} --source-ranges=<CORP_CIDR> --project={proj}"
@@ -583,18 +629,12 @@ impl Check for Gcp27SecretManagerHardening {
             {
                 Ok(secrets) => {
                     any_ok = true;
+                    let total_secrets = secrets.len();
+                    let mut no_rotation_count = 0usize;
                     for sec in secrets {
                         let sname = sec.get("name").and_then(|v| v.as_str()).unwrap_or("secret");
                         if sec.get("rotation").is_none() {
-                            findings.push(Finding {
-                                resource: sname.to_string(),
-                                severity: Severity::Medium,
-                                title: "Secret Manager secret has no rotation policy".to_string(),
-                                detail: format!(
-                                    "Secret {sname} has no rotation schedule configured."
-                                ),
-                                remediation: None,
-                            });
+                            no_rotation_count += 1;
                         }
                         if let Ok(iam) = ctx
                             .client
@@ -617,6 +657,19 @@ impl Check for Gcp27SecretManagerHardening {
                                 });
                             }
                         }
+                    }
+                    if no_rotation_count > 0 {
+                        findings.push(Finding {
+                            resource: format!("projects/{proj}/secrets"),
+                            severity: Severity::Low,
+                            title: format!(
+                                "{no_rotation_count} of {total_secrets} Secret Manager secrets have no rotation policy"
+                            ),
+                            detail: format!(
+                                "Project {proj} has {no_rotation_count}/{total_secrets} secrets without an automatic rotation schedule."
+                            ),
+                            remediation: None,
+                        });
                     }
                 }
                 Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
@@ -700,7 +753,29 @@ impl Check for Gcp28GceMetadataAndOsLogin {
                                 .map(|s| s.eq_ignore_ascii_case("true"))
                                 .unwrap_or(false)
                     });
-                    if !oslogin_enabled {
+                    let has_vms = match ctx
+                        .client
+                        .get_json(
+                            &ctx.client.endpoints.compute,
+                            &format!("compute/v1/projects/{proj}/aggregated/instances"),
+                        )
+                        .await
+                    {
+                        Ok(inst_val) => inst_val
+                            .get("items")
+                            .and_then(|v| v.as_object())
+                            .map(|items| {
+                                items.values().any(|zv| {
+                                    zv.get("instances")
+                                        .and_then(|v| v.as_array())
+                                        .map(|a| !a.is_empty())
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .unwrap_or(true),
+                        Err(_) => true,
+                    };
+                    if !oslogin_enabled && has_vms {
                         findings.push(Finding {
                             resource: format!("projects/{proj}"),
                             severity: Severity::Medium,
@@ -1385,7 +1460,8 @@ impl Check for Gcp34DeploymentManagerPivot {
                             for m in members {
                                 let ms = m.as_str().unwrap_or("");
                                 if ms.ends_with("@cloudservices.gserviceaccount.com")
-                                    && (role == "roles/editor" || role == "roles/owner")
+                                    && (role == "roles/owner"
+                                        || (role == "roles/editor" && dm_enabled))
                                 {
                                     findings.push(Finding {
                                         resource: format!("projects/{proj}"),

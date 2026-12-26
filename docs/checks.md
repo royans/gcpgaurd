@@ -1,6 +1,6 @@
 # `gcpguard` Check Reference (30 GCP + 6 Workspace)
 
-Every check in `gcpguard` is **100% read-only**, returns `PASS | WARN | FAIL | SKIPPED`, and carries a `blast_radius` (`Safe for Prod`, `Dry-Run First`, or `Sandbox Only`). If you intentionally accept a risk for a specific environment, you can suppress it with `--skip-checks <ID1,ID2>`.
+Every check in `gcpguard` is **100% read-only**, returns `PASS | WARN | FAIL | SKIPPED`, and carries a `blast_radius` (`Safe for Prod`, `Dry-Run First`, or `Sandbox Only`). If you intentionally accept a risk for a specific environment, you can suppress an entire check with `--skip-checks <ID1,ID2>`, suppress specific resources with `--ignore-file <path>`, or allow-list corporate domains/registries with `--trusted-domains` and `--trusted-registries`.
 
 ## LLM & Analyst Interpretation Guide
 

@@ -149,7 +149,9 @@ async fn main() {
         save_baseline,
         diff_baseline,
     )
-    .await;
+    .await
+    .with_trusted_domains(cli.trusted_domains)
+    .with_trusted_registries(cli.trusted_registries);
 
     if ctx.projects.is_empty() {
         exit_with_error(
@@ -255,6 +257,13 @@ async fn main() {
         quiet,
     )
     .await;
+
+    if let Some(ignore_path) = cli.ignore_file {
+        match gcpguard::ignore::IgnoreList::load(std::path::Path::new(&ignore_path)) {
+            Ok(ignore_list) => report.apply_ignore_list(&ignore_list),
+            Err(e) => exit_with_error(agent_mode, "RUNTIME_ERROR", &e.to_string(), ""),
+        }
+    }
 
     let min_sev = cli.min_severity.map(|s| match s {
         FailOnArg::Critical => Severity::Critical,

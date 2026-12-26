@@ -1390,3 +1390,182 @@ async fn test_gcp06_gemini_and_high_spend_billing_protections() {
     assert_eq!(res4.status, CheckStatus::Warn);
     assert!(res4.findings[0].detail.contains("unverifiable"));
 }
+
+#[tokio::test]
+async fn test_false_positive_reductions_and_ignore_file() {
+    let server = MockServer::start().await;
+
+    // Project number resolution for GCP-06 budgetFilter.projects (must be mounted before make_ctx)
+    Mock::given(method("GET"))
+        .and(path("/v3/projects/demo-proj"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "projects/123456789012",
+            "projectId": "demo-proj"
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-06: budgetFilter.projects uses projects/{projectNumber} + pubsubTopic -> PASS
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "services": [{"config": {"name": "generativelanguage.googleapis.com"}}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/billingInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "billingAccountName": "billingAccounts/0001",
+            "billingEnabled": true
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billingAccounts/0001/budgets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "budgets": [{
+                "displayName": "Project Number Budget",
+                "budgetFilter": { "projects": ["projects/123456789012"] },
+                "amount": { "specifiedAmount": { "units": "100", "currencyCode": "USD" } },
+                "thresholdRules": [{ "thresholdPercent": 0.9 }],
+                "notificationsRule": { "pubsubTopic": "projects/demo-proj/topics/kill" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-02: :getEffectivePolicy returns inherited org policy -> PASS
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"/v2/projects/demo-proj/policies/.*:getEffectivePolicy",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "spec": { "rules": [{ "enforce": true }] }
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-22: sslMode=ENCRYPTED_ONLY with requireSsl=false -> PASS
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "name": "modern-sql",
+                "settings": {
+                    "ipConfiguration": {
+                        "requireSsl": false,
+                        "sslMode": "ENCRYPTED_ONLY",
+                        "authorizedNetworks": []
+                    }
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-19: MAX_TOKENS=4096 & TOKEN_TTL=3600 ignored, while STRIPE_SECRET=sk_live_abcdefgh1234 flagged
+    Mock::given(method("GET"))
+        .and(path("/v2/projects/demo-proj/locations/-/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "services": [{
+                "name": "projects/demo-proj/locations/us-central1/services/app",
+                "template": {
+                    "containers": [{
+                        "image": "us-docker.pkg.dev/shared-artifacts/team/app:v1",
+                        "env": [
+                            {"name": "MAX_TOKENS", "value": "4096"},
+                            {"name": "TOKEN_TTL", "value": "3600"},
+                            {"name": "STRIPE_SECRET", "value": "sk_live_abcdefgh1234"}
+                        ]
+                    }]
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-34: @cloudservices.gserviceaccount.com editor when DM is DISABLED -> PASS
+    Mock::given(method("GET"))
+        .and(path(
+            "/v1/projects/demo-proj/services/deploymentmanager.googleapis.com",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": "DISABLED" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v3/projects/demo-proj:getIamPolicy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "bindings": [
+                {"role": "roles/editor", "members": ["serviceAccount:123@cloudservices.gserviceaccount.com"]},
+                {"role": "roles/owner", "members": ["user:alice@corp.com", "user:charlie@corp.com", "user:bob@subsidiary.com"]}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let ctx = make_ctx(&server, Profile::Full)
+        .await
+        .with_trusted_domains(vec!["subsidiary.com".to_string()])
+        .with_trusted_registries(vec!["us-docker.pkg.dev/shared-artifacts".to_string()]);
+
+    assert_eq!(run_one(&ctx, "GCP-06").await.status, CheckStatus::Pass);
+    assert_eq!(run_one(&ctx, "GCP-02").await.status, CheckStatus::Pass);
+    assert_eq!(run_one(&ctx, "GCP-22").await.status, CheckStatus::Pass);
+    assert_eq!(run_one(&ctx, "GCP-34").await.status, CheckStatus::Pass);
+    assert_eq!(run_one(&ctx, "GCP-04").await.status, CheckStatus::Pass);
+
+    let r14 = run_one(&ctx, "GCP-14").await;
+    assert!(!r14
+        .findings
+        .iter()
+        .any(|f| f.title.contains("Untrusted") || f.title.contains("external")));
+
+    let r19 = run_one(&ctx, "GCP-19").await;
+    assert_eq!(r19.status, CheckStatus::Fail);
+    assert_eq!(r19.findings.len(), 1);
+    assert!(r19.findings[0].title.contains("STRIPE_SECRET"));
+
+    // Ignore file suppression test (including expired rule)
+    let dir = TempDir::new().unwrap();
+    let ignore_path = dir.path().join("ignore.json");
+    std::fs::write(
+        &ignore_path,
+        serde_json::to_string(&json!([
+            {
+                "check_id": "GCP-19",
+                "resource": "projects/demo-proj/locations/us-central1/services/*",
+                "reason": "Accepted test",
+                "expires": "2099-01-01"
+            },
+            {
+                "check_id": "GCP-14",
+                "resource": "*",
+                "reason": "Expired rule should not apply",
+                "expires": "2020-01-01"
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let ignore_list = gcpguard::ignore::IgnoreList::load(&ignore_path).unwrap();
+    let mut report = run_audit(
+        &ctx,
+        false,
+        &[],
+        &["GCP-14".to_string(), "GCP-19".to_string()],
+        true,
+    )
+    .await;
+    report.apply_ignore_list(&ignore_list);
+    assert_eq!(report.suppressed_findings, 1);
+    assert_eq!(
+        report
+            .results
+            .iter()
+            .find(|r| r.id == "GCP-19")
+            .unwrap()
+            .status,
+        CheckStatus::Pass
+    );
+}

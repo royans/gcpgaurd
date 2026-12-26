@@ -417,7 +417,14 @@ impl Check for Gws04ThirdPartyOAuthSprawl {
                             || st.contains("admin.directory")
                     });
 
-                    if ioc_hit || high_risk_scope {
+                    let is_google_first_party = client_id
+                        == "32555940559.apps.googleusercontent.com"
+                        || client_id
+                            == "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
+                        || (tok.get("nativeApp").and_then(|v| v.as_bool()) == Some(true)
+                            && (display == "Google Cloud SDK" || display == "Google Chrome"));
+
+                    if ioc_hit || (high_risk_scope && !is_google_first_party) {
                         findings.push(Finding {
                             resource: format!("oauth:{client_id}"),
                             severity: if ioc_hit {
@@ -582,21 +589,35 @@ impl Check for Gws06AdminAndLoginDrift {
             Err(e) => return skip_gws(self.id(), self.name(), &e),
         };
 
+        let ip_prefix = |ip: &str| -> String {
+            let parts: Vec<&str> = ip.split('.').collect();
+            if parts.len() == 4 {
+                format!("{}.{}.{}", parts[0], parts[1], parts[2])
+            } else {
+                ip.to_string()
+            }
+        };
         let mut known_ips: HashSet<String> = HashSet::new();
         for item in &base_logins {
             if let Some(ip) = item.get("ipAddress").and_then(|v| v.as_str()) {
-                known_ips.insert(ip.to_string());
+                known_ips.insert(ip_prefix(ip));
             }
         }
 
         let mut findings = Vec::new();
+        let mut seen_actor_ip: HashSet<(String, String)> = HashSet::new();
         for item in &recent_logins {
             let ip = item.get("ipAddress").and_then(|v| v.as_str()).unwrap_or("");
             let actor = item
                 .pointer("/actor/email")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            if !ip.is_empty() && !known_ips.is_empty() && !known_ips.contains(ip) {
+            let pref = ip_prefix(ip);
+            if !ip.is_empty()
+                && !known_ips.is_empty()
+                && !known_ips.contains(&pref)
+                && seen_actor_ip.insert((actor.to_string(), pref))
+            {
                 findings.push(Finding {
                     resource: format!("user:{actor}"),
                     severity: Severity::High,

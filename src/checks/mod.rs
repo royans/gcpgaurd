@@ -251,6 +251,7 @@ pub async fn run_audit(
         top_priorities: priorities,
         all_priorities,
         truncated_findings: 0,
+        suppressed_findings: 0,
         results,
     }
 }

@@ -151,4 +151,16 @@ pub struct Cli {
     /// Diff against a saved Tripwire snapshot, display changes, and update the snapshot
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub tripwire_update: Option<String>,
+
+    /// Optional JSON suppression file for accepted risks (supports check_id, resource, reason, expires)
+    #[arg(long)]
+    pub ignore_file: Option<String>,
+
+    /// Comma-separated additional trusted corporate domains for GCP-04
+    #[arg(long, value_delimiter = ',')]
+    pub trusted_domains: Vec<String>,
+
+    /// Comma-separated additional trusted container registry prefixes for GCP-14
+    #[arg(long, value_delimiter = ',')]
+    pub trusted_registries: Vec<String>,
 }
