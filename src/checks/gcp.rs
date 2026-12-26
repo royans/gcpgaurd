@@ -774,9 +774,26 @@ impl Check for Gcp04ExternalPrincipals {
             };
             let is_cross_project_sa = member
                 .strip_prefix("serviceAccount:")
-                .and_then(|sa| sa.split('@').nth(1))
-                .and_then(|host| host.strip_suffix(".iam.gserviceaccount.com"))
-                .map(|sa_proj| sa_proj != proj && !ctx.projects.iter().any(|p| p == sa_proj))
+                .and_then(|sa| sa.split_once('@'))
+                .map(|(local, host)| {
+                    // Exclude Google-managed service agents (e.g. service-<num>@containerregistry.iam.gserviceaccount.com, *@gcp-sa-*.iam.gserviceaccount.com)
+                    let is_google_managed = (local.starts_with("service-")
+                        && local["service-".len()..]
+                            .chars()
+                            .all(|c| c.is_ascii_digit()))
+                        || host.starts_with("gcp-sa-")
+                        || host == "containerregistry.iam.gserviceaccount.com"
+                        || host == "compute-system.iam.gserviceaccount.com"
+                        || host == "container-engine-robot.iam.gserviceaccount.com";
+                    if is_google_managed {
+                        return false;
+                    }
+                    host.strip_suffix(".iam.gserviceaccount.com")
+                        .map(|sa_proj| {
+                            sa_proj != proj && !ctx.projects.iter().any(|p| p == sa_proj)
+                        })
+                        .unwrap_or(false)
+                })
                 .unwrap_or(false);
 
             if is_gmail || is_external_user_or_group || is_cross_project_sa {

@@ -2,6 +2,23 @@
 
 Every check in `gcpguard` is **100% read-only**, returns `PASS | WARN | FAIL | SKIPPED`, and carries a `blast_radius` (`Safe for Prod`, `Dry-Run First`, or `Sandbox Only`). If you intentionally accept a risk for a specific environment, you can suppress it with `--skip-checks <ID1,ID2>`.
 
+## LLM & Analyst Interpretation Guide
+
+If you are an AI assistant or security analyst reviewing `gcpguard` output for a user, use these rules to explain findings accurately:
+
+1. **Distinguish `SKIPPED` due to Disabled API vs. Missing IAM Role:**
+   - *"API has not been used in project ... or it is disabled"* (e.g., `apikeys.googleapis.com` in `GCP-13` or `orgpolicy.googleapis.com` in `GCP-02`) is **not a failure** — having unused APIs disabled actually *reduces* attack surface. Only recommend enabling an API if the user actually uses that feature (e.g., Org Policies in an Organization).
+   - *"Missing roles/..."* means the caller lacks read-only visibility; see [iam-setup.md](iam-setup.md) to grant the minimal read-only role.
+2. **Respect `blast_radius` before suggesting `Fix:` commands:**
+   - `Safe for Prod`: Informational / read-only triage or additive guardrails.
+   - `Dry-Run First`: Mutating changes (deleting SA keys, removing IAM bindings, enforcing Org Policies, updating Cloud Run egress) can break live workloads if an app still relies on them. Always advise verifying usage in Cloud Logging / IAM Recommender before running `Fix:`.
+   - `Sandbox Only`: Never run directly in production without staged testing.
+3. **Solo/Personal Projects vs. Production Enterprises:**
+   - In a solo developer's personal project, a `@gmail.com` `roles/owner` (`GCP-04`) or missing Org Policy (`GCP-02`) is expected; focus the user's attention on **stale SA JSON keys (`GCP-01`)**, **public exposure (`GCP-03`, `GCP-22`, `GCP-24`)**, and **billing/AI guardrails (`GCP-06`)**.
+   - In a multi-person or enterprise org, `@gmail.com` owners, missing Org Policies, and unconditioned WIF providers (`GCP-25`) are high-priority governance risks.
+4. **Next Steps to Suggest:**
+   - Run `gcpguard --profile full` for all 30 GCP checks, `gcpguard --all` to sweep every accessible project/org, or `gcpguard --tripwire-init` / `--tripwire-check` to track any unexpected config drift.
+
 ## Table of Contents
 1. [IAM & Credentials](#1-iam--credentials) (`GCP-01`, `GCP-04`, `GCP-05`, `GCP-08`, `GCP-13`, `GCP-25`)
 2. [Governance & Org Policy](#2-governance--org-policy) (`GCP-02`)

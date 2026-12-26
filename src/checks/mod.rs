@@ -206,6 +206,8 @@ pub async fn run_audit(
     AuditReport {
         tool: "gcpguard".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        repository: "https://github.com/royans/gcpgaurd".to_string(),
+        docs_url: "https://github.com/royans/gcpgaurd/blob/main/docs/checks.md".to_string(),
         timestamp: Utc::now().to_rfc3339(),
         duration_ms: start.elapsed().as_millis() as u64,
         scope: ctx.scope.clone(),

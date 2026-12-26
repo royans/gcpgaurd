@@ -768,6 +768,30 @@ async fn test_scope_all_auto_discovers_orgs_and_projects() {
 }
 
 #[tokio::test]
+async fn test_gcp04_ignores_google_managed_service_agent_and_header_links() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v3/projects/demo-proj:getIamPolicy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "bindings": [{
+                "role": "roles/editor",
+                "members": ["serviceAccount:service-232747363290@containerregistry.iam.gserviceaccount.com"]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let ctx = make_ctx(&server, Profile::Quick).await;
+    let res = run_one(&ctx, "GCP-04").await;
+    assert_eq!(res.status, CheckStatus::Pass);
+
+    let report = run_audit(&ctx, false, &[], &["GCP-04".to_string()], true).await;
+    let term = render_report(&report, FormatArg::Terminal, false, false).unwrap();
+    assert!(term.contains("https://github.com/royans/gcpgaurd"));
+    assert!(term.contains("https://github.com/royans/gcpgaurd/blob/main/docs/checks.md"));
+}
+
+#[tokio::test]
 async fn test_gcp_services_23_to_30_and_metadata_redaction() {
     let server = MockServer::start().await;
 

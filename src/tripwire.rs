@@ -457,7 +457,11 @@ pub fn render_tripwire_terminal(report: &TripwireDiffReport, use_color: bool) ->
 
     let mut out = String::new();
     out.push_str(&format!(
-        "{bold}gcpguard tripwire{reset} | Scope: {} | Baseline: {}\n",
+        "{bold}gcpguard tripwire{reset} — GCP Config Integrity & Change Detection\n"
+    ));
+    out.push_str("Repo: https://github.com/royans/gcpgaurd | Docs: https://github.com/royans/gcpgaurd/blob/main/docs/ci-and-tripwire.md\n");
+    out.push_str(&format!(
+        "Scope: {} | Baseline: {}\n",
         sanitize_terminal(&report.scope),
         sanitize_terminal(&report.baseline_captured_at)
     ));
@@ -519,6 +523,9 @@ pub fn render_tripwire_terminal(report: &TripwireDiffReport, use_color: bool) ->
 pub fn render_tripwire_markdown(report: &TripwireDiffReport) -> String {
     let mut out = String::new();
     out.push_str("# gcpguard Tripwire Integrity Report\n\n");
+    out.push_str(
+        "- **Docs:** https://github.com/royans/gcpgaurd/blob/main/docs/ci-and-tripwire.md\n",
+    );
     out.push_str(&format!("- **Scope:** `{}`\n", report.scope));
     out.push_str(&format!(
         "- **Baseline:** `{}` (`{}`)\n",

@@ -66,8 +66,15 @@ pub fn render_terminal(report: &AuditReport, use_color: bool, all_findings: bool
 
     let mut out = String::new();
     out.push_str(&format!(
-        "{bold}gcpguard v{}{reset} | Scope: {} | Profile: {:?} | Projects: {}\n",
-        report.version,
+        "{bold}gcpguard v{}{reset} — Read-Only GCP & Google Workspace Security Posture Auditor\n",
+        report.version
+    ));
+    out.push_str(&format!(
+        "{dim}Repo: {} | Docs: {}{reset}\n",
+        report.repository, report.docs_url
+    ));
+    out.push_str(&format!(
+        "Scope: {} | Profile: {:?} | Projects: {}\n",
         sanitize_terminal(&report.scope.to_string()),
         report.profile,
         report.projects_scanned.len()
@@ -148,12 +155,18 @@ pub fn render_terminal(report: &AuditReport, use_color: bool, all_findings: bool
         report.summary.low_findings,
         report.summary.info_findings
     ));
+    out.push_str(&format!(
+        "{dim}Check details & LLM remediation context: {}{reset}\n",
+        report.docs_url
+    ));
     out
 }
 
 pub fn render_markdown(report: &AuditReport) -> String {
     let mut out = String::new();
     out.push_str("# gcpguard Security Posture Report\n\n");
+    out.push_str(&format!("- **Repository:** {}\n", report.repository));
+    out.push_str(&format!("- **Check Reference:** {}\n", report.docs_url));
     out.push_str(&format!("- **Scope:** `{}`\n", report.scope));
     out.push_str(&format!("- **Profile:** `{:?}`\n", report.profile));
     out.push_str(&format!("- **Timestamp:** `{}`\n", report.timestamp));
