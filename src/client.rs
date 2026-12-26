@@ -39,6 +39,7 @@ pub struct ApiEndpoints {
     pub cloudscheduler: String,
     pub apigateway: String,
     pub workflows: String,
+    pub policyanalyzer: String,
 }
 
 impl Default for ApiEndpoints {
@@ -73,6 +74,7 @@ impl Default for ApiEndpoints {
             cloudscheduler: "https://cloudscheduler.googleapis.com".to_string(),
             apigateway: "https://apigateway.googleapis.com".to_string(),
             workflows: "https://workflows.googleapis.com".to_string(),
+            policyanalyzer: "https://policyanalyzer.googleapis.com".to_string(),
         }
     }
 }
@@ -109,7 +111,8 @@ impl ApiEndpoints {
             dns: base.clone(),
             cloudscheduler: base.clone(),
             apigateway: base.clone(),
-            workflows: base,
+            workflows: base.clone(),
+            policyanalyzer: base,
         }
     }
 }

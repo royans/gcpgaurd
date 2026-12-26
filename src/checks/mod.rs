@@ -59,6 +59,18 @@ pub(crate) fn finalize_findings(
     if findings.is_empty() {
         return CheckResult::pass(id, name, cat, blast, pass_msg);
     }
+    if findings.iter().all(|f| f.severity == Severity::Info) {
+        return CheckResult {
+            id: id.to_string(),
+            name: name.to_string(),
+            category: cat.to_string(),
+            status: CheckStatus::Pass,
+            blast_radius: blast,
+            summary: pass_msg.to_string(),
+            findings,
+            skip_reason: None,
+        };
+    }
     let has_high_or_crit = findings
         .iter()
         .any(|f| matches!(f.severity, Severity::Critical | Severity::High));
@@ -200,6 +212,11 @@ pub async fn run_audit(
                 investigation_hint: risk.investigation_hint.map(|s| s.to_string()),
                 resource: f.resource.clone(),
                 title: f.title.clone(),
+                detail: if f.detail.is_empty() {
+                    None
+                } else {
+                    Some(f.detail.clone())
+                },
                 remediation_command,
                 remediation_guidance,
             });

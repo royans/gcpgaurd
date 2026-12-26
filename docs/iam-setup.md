@@ -42,9 +42,10 @@ do
 done
 ```
 
-### Optional Roles (For Full 30-Check Coverage)
+### Optional Roles (For Full Coverage & Usage Context)
 - **Billing Budgets (`GCP-06`):** Grant `roles/billing.viewer` on the **Billing Account** (not the org).
 - **VPC Service Controls (`GCP-15`):** Grant `roles/accesscontextmanager.policyReader` on the Organization.
+- **SA Key Last-Used Context (`GCP-01`):** Grant `roles/policyanalyzer.activityAnalysisViewer` (90-day last-auth timestamps) and `roles/logging.viewer` (30-day caller IP, user-agent, and method).
 
 ### Graceful Degradation
 `gcpguard` **never crashes on HTTP 403**. If a role or API is missing, the affected check is marked `SKIPPED` and listed in `missing_permissions` (JSON) so you know the exact role needed.

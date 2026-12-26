@@ -140,6 +140,14 @@ pub fn render_terminal(report: &AuditReport, use_color: bool, all_findings: bool
                 sanitize_terminal(&p.title),
                 p.blast_radius
             ));
+            if let Some(detail) = &p.detail {
+                if p.priority != "P3" || p.check_id == "GCP-01" || p.check_id == "GCP-06" {
+                    out.push_str(&format!(
+                        "    {dim}Context:{reset} {}\n",
+                        sanitize_terminal(detail)
+                    ));
+                }
+            }
             if p.needs_investigation {
                 if let Some(hint) = &p.investigation_hint {
                     out.push_str(&format!(

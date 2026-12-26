@@ -180,6 +180,8 @@ pub struct PriorityFinding {
     pub investigation_hint: Option<String>,
     pub resource: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

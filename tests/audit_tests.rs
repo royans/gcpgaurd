@@ -1110,3 +1110,283 @@ async fn test_gcp_services_23_to_30_and_metadata_redaction() {
     assert_eq!(run_one(&ctx, "GCP-29").await.status, CheckStatus::Fail);
     assert_eq!(run_one(&ctx, "GCP-30").await.status, CheckStatus::Warn);
 }
+
+#[tokio::test]
+async fn test_gcp01_sa_last_used_context_and_dormant_hint() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/serviceAccounts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accounts": [
+                {"email": "active-sa@demo-proj.iam.gserviceaccount.com"},
+                {"email": "dormant-sa@demo-proj.iam.gserviceaccount.com"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/v1/projects/demo-proj/serviceAccounts/active-sa%40demo-proj.iam.gserviceaccount.com/keys",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [{"name": "projects/demo-proj/serviceAccounts/active-sa@demo-proj.iam.gserviceaccount.com/keys/k-active", "validAfterTime": "2020-01-01T00:00:00Z"}]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/v1/projects/demo-proj/serviceAccounts/dormant-sa%40demo-proj.iam.gserviceaccount.com/keys",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [{"name": "projects/demo-proj/serviceAccounts/dormant-sa@demo-proj.iam.gserviceaccount.com/keys/k-dormant", "validAfterTime": "2020-01-01T00:00:00Z"}]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/locations/global/activityTypes/serviceAccountKeyLastAuthentication/activities:query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "activities": [{
+                "activity": {
+                    "serviceAccountKey": {
+                        "fullResourceName": "//iam.googleapis.com/projects/demo-proj/serviceAccounts/active-sa@demo-proj.iam.gserviceaccount.com/keys/k-active"
+                    },
+                    "lastAuthenticatedTime": "2026-12-20T07:00:00Z"
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/locations/global/activityTypes/serviceAccountLastAuthentication/activities:query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "activities": [{
+                "activity": {
+                    "serviceAccount": {
+                        "fullResourceName": "//iam.googleapis.com/projects/demo-proj/serviceAccounts/active-sa@demo-proj.iam.gserviceaccount.com"
+                    },
+                    "lastAuthenticatedTime": "2026-12-25T07:00:00Z"
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v2/entries:list"))
+        .and(wiremock::matchers::body_string_contains("active-sa@demo-proj.iam.gserviceaccount.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [{
+                "timestamp": "2026-12-25T14:12:00Z",
+                "protoPayload": {
+                    "methodName": "storage.objects.get",
+                    "authenticationInfo": {
+                        "principalEmail": "active-sa@demo-proj.iam.gserviceaccount.com",
+                        "serviceAccountKeyName": "//iam.googleapis.com/projects/demo-proj/serviceAccounts/active-sa@demo-proj.iam.gserviceaccount.com/keys/k-active"
+                    },
+                    "requestMetadata": {
+                        "callerIp": "203.0.113.5",
+                        "callerSuppliedUserAgent": "python-requests/2.31"
+                    }
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v2/entries:list"))
+        .and(wiremock::matchers::body_string_contains(
+            "dormant-sa@demo-proj.iam.gserviceaccount.com",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "entries": [] })))
+        .mount(&server)
+        .await;
+
+    let ctx = make_ctx(&server, Profile::Quick).await;
+    let report = run_audit(&ctx, false, &[], &["GCP-01".to_string()], true).await;
+    assert_eq!(report.results.len(), 1);
+    let r = &report.results[0];
+    assert_eq!(r.status, CheckStatus::Fail);
+    assert_eq!(r.findings.len(), 2);
+
+    let active_f = r
+        .findings
+        .iter()
+        .find(|f| f.resource.contains("k-active"))
+        .unwrap();
+    assert!(active_f.detail.contains("2026-12-20T07:00:00Z"));
+    assert!(active_f.detail.contains("203.0.113.5"));
+    assert!(active_f.detail.contains("python-requests/2.31"));
+    assert!(active_f.detail.contains("storage.objects.get"));
+
+    let dormant_f = r
+        .findings
+        .iter()
+        .find(|f| f.resource.contains("k-dormant"))
+        .unwrap();
+    assert!(dormant_f.detail.contains("Never in last 90d"));
+    assert!(dormant_f
+        .detail
+        .contains("No audit log activity in last 30d"));
+
+    let dormant_p = report
+        .top_priorities
+        .iter()
+        .find(|p| p.resource.contains("k-dormant"))
+        .unwrap();
+    assert!(dormant_p
+        .investigation_hint
+        .as_deref()
+        .unwrap_or("")
+        .contains("Dormant key"));
+
+    let term = render_report(&report, FormatArg::Terminal, false, false).unwrap();
+    assert!(term.contains("Context:"));
+    assert!(term.contains("203.0.113.5"));
+}
+
+#[tokio::test]
+async fn test_gcp06_gemini_and_high_spend_billing_protections() {
+    // 1. Gemini + Compute + Storage with 0 budgets -> FAIL (High)
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "services": [
+                {"config": {"name": "generativelanguage.googleapis.com"}},
+                {"config": {"name": "compute.googleapis.com"}},
+                {"config": {"name": "storage.googleapis.com"}}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/billingInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "billingAccountName": "billingAccounts/0001",
+            "billingEnabled": true
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billingAccounts/0001/budgets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "budgets": [] })))
+        .mount(&server)
+        .await;
+
+    let ctx = make_ctx(&server, Profile::Quick).await;
+    let res = run_one(&ctx, "GCP-06").await;
+    assert_eq!(res.status, CheckStatus::Fail);
+    assert!(res.findings[0]
+        .detail
+        .contains("generativelanguage.googleapis.com"));
+    assert!(res.findings[0].detail.contains("compute.googleapis.com"));
+    assert!(res.findings[0].detail.contains("storage.googleapis.com"));
+
+    // 2. Alert-only budget (no pubsubTopic) -> WARN (Medium)
+    let server2 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "services": [{"config": {"name": "generativelanguage.googleapis.com"}}]
+        })))
+        .mount(&server2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/billingInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "billingAccountName": "billingAccounts/0001",
+            "billingEnabled": true
+        })))
+        .mount(&server2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billingAccounts/0001/budgets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "budgets": [{
+                "displayName": "Monthly Cap",
+                "amount": { "specifiedAmount": { "units": "100", "currencyCode": "USD" } },
+                "thresholdRules": [{ "thresholdPercent": 0.5 }, { "thresholdPercent": 0.9 }]
+            }]
+        })))
+        .mount(&server2)
+        .await;
+
+    let ctx2 = make_ctx(&server2, Profile::Quick).await;
+    let res2 = run_one(&ctx2, "GCP-06").await;
+    assert_eq!(res2.status, CheckStatus::Warn);
+    assert!(res2.findings[0].detail.contains("100 USD"));
+    assert!(res2.findings[0].detail.contains("50%/90%"));
+    assert!(res2.findings[0]
+        .detail
+        .contains("Auto-cap/Kill-switch: NONE"));
+
+    // 3. Budget WITH pubsubTopic -> PASS with Info inventory finding
+    let server3 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "services": [{"config": {"name": "generativelanguage.googleapis.com"}}]
+        })))
+        .mount(&server3)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/billingInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "billingAccountName": "billingAccounts/0001",
+            "billingEnabled": true
+        })))
+        .mount(&server3)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billingAccounts/0001/budgets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "budgets": [{
+                "displayName": "Hard Cap",
+                "amount": { "specifiedAmount": { "units": "50", "currencyCode": "USD" } },
+                "thresholdRules": [{ "thresholdPercent": 1.0 }],
+                "notificationsRule": { "pubsubTopic": "projects/demo-proj/topics/kill-billing" }
+            }]
+        })))
+        .mount(&server3)
+        .await;
+
+    let ctx3 = make_ctx(&server3, Profile::Quick).await;
+    let res3 = run_one(&ctx3, "GCP-06").await;
+    assert_eq!(res3.status, CheckStatus::Pass);
+    assert_eq!(res3.findings.len(), 1);
+    assert!(res3.findings[0].detail.contains("Pub/Sub configured"));
+
+    // 4. 403 on billingbudgets -> WARN (Medium), NOT silent PASS
+    let server4 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "services": [{"config": {"name": "generativelanguage.googleapis.com"}}]
+        })))
+        .mount(&server4)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/billingInfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "billingAccountName": "billingAccounts/0001",
+            "billingEnabled": true
+        })))
+        .mount(&server4)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billingAccounts/0001/budgets"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+        .mount(&server4)
+        .await;
+
+    let ctx4 = make_ctx(&server4, Profile::Quick).await;
+    let res4 = run_one(&ctx4, "GCP-06").await;
+    assert_eq!(res4.status, CheckStatus::Warn);
+    assert!(res4.findings[0].detail.contains("unverifiable"));
+}

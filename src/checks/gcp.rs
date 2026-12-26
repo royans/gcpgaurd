@@ -198,7 +198,7 @@ impl Check for Gcp01SaKeys {
             }
         }
 
-        let mut findings = Vec::new();
+        let mut flagged_keys: Vec<(String, String, String, i64)> = Vec::new();
         let now = Utc::now();
         let results = stream::iter(sa_emails)
             .map(|(proj, email)| {
@@ -240,7 +240,7 @@ impl Check for Gcp01SaKeys {
                         .get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
-                    let key_id = key_name.rsplit('/').next().unwrap_or(key_name);
+                    let key_id = key_name.rsplit('/').next().unwrap_or(key_name).to_string();
                     ctx.record_sa_key_id(format!("{email}:{key_id}")).await;
 
                     let valid_after = key
@@ -249,23 +249,7 @@ impl Check for Gcp01SaKeys {
                         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                         .map(|dt| dt.with_timezone(&Utc));
                     let age_days = valid_after.map(|dt| (now - dt).num_days()).unwrap_or(0);
-                    let severity = if age_days > 90 {
-                        Severity::Critical
-                    } else {
-                        Severity::High
-                    };
-
-                    findings.push(Finding {
-                        resource: format!("projects/{proj}/serviceAccounts/{email}/keys/{key_id}"),
-                        severity,
-                        title: format!("Active user-managed SA key ({age_days}d old)"),
-                        detail: format!(
-                            "Service account {email} has active user-managed JSON key {key_id} (age: {age_days} days)."
-                        ),
-                        remediation: Some(format!(
-                            "gcloud iam service-accounts keys delete {key_id} --iam-account={email} --project={proj}"
-                        )),
-                    });
+                    flagged_keys.push((proj.clone(), email.clone(), key_id, age_days));
                 }
             }
         }
@@ -280,6 +264,232 @@ impl Check for Gcp01SaKeys {
                     format!("Missing roles/iam.serviceAccountKeyAdmin or viewer: {err}"),
                 );
             }
+        }
+
+        // Best-effort enrichment: "When" (Policy Analyzer 90d) and "Where" (Cloud Logging 30d)
+        let unique_projects: Vec<String> = flagged_keys
+            .iter()
+            .map(|(p, _, _, _)| p.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let unique_sas: Vec<(String, String)> = flagged_keys
+            .iter()
+            .map(|(p, e, _, _)| (p.clone(), e.clone()))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        // 1. Policy Analyzer (per unique project with flagged keys)
+        let pa_results = stream::iter(unique_projects)
+            .map(|proj| {
+                let client = ctx.client.clone();
+                async move {
+                    let key_path = format!(
+                        "v1/projects/{proj}/locations/global/activityTypes/serviceAccountKeyLastAuthentication/activities:query"
+                    );
+                    let sa_path = format!(
+                        "v1/projects/{proj}/locations/global/activityTypes/serviceAccountLastAuthentication/activities:query"
+                    );
+                    let (key_res, sa_res) = tokio::join!(
+                        client.get_paginated(&client.endpoints.policyanalyzer, &key_path, "activities"),
+                        client.get_paginated(&client.endpoints.policyanalyzer, &sa_path, "activities")
+                    );
+                    (proj, key_res, sa_res)
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut pa_key_available: HashMap<String, bool> = HashMap::new();
+        let mut key_last_auth: HashMap<(String, String, String), String> = HashMap::new();
+        let mut sa_last_auth: HashMap<(String, String), String> = HashMap::new();
+
+        for (proj, key_res, sa_res) in pa_results {
+            match key_res {
+                Ok(activities) => {
+                    pa_key_available.insert(proj.clone(), true);
+                    for act in activities {
+                        let inner = act.get("activity").unwrap_or(&act);
+                        let full_name = inner
+                            .get("serviceAccountKey")
+                            .and_then(|k| k.get("fullResourceName"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let ts = inner
+                            .get("lastAuthenticatedTime")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !full_name.is_empty() && !ts.is_empty() {
+                            // //iam.googleapis.com/projects/{p}/serviceAccounts/{email}/keys/{key_id}
+                            let parts: Vec<&str> = full_name.split('/').collect();
+                            if parts.len() >= 4 && parts[parts.len() - 2] == "keys" {
+                                let kid = parts[parts.len() - 1].to_string();
+                                let sa_email = parts[parts.len() - 3].to_string();
+                                key_last_auth.insert((proj.clone(), sa_email, kid), ts.to_string());
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    pa_key_available.insert(proj.clone(), false);
+                }
+            }
+            if let Ok(activities) = sa_res {
+                for act in activities {
+                    let inner = act.get("activity").unwrap_or(&act);
+                    let full_name = inner
+                        .get("serviceAccount")
+                        .and_then(|k| k.get("fullResourceName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let ts = inner
+                        .get("lastAuthenticatedTime")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if let Some(sa_email) = full_name.rsplit('/').next() {
+                        if !sa_email.is_empty() && !ts.is_empty() {
+                            sa_last_auth
+                                .insert((proj.clone(), sa_email.to_string()), ts.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Cloud Logging (per unique SA with flagged keys, last 30d)
+        let cutoff_30d = (now - Duration::days(30)).to_rfc3339();
+        let log_results = stream::iter(unique_sas)
+            .map(|(proj, email)| {
+                let client = ctx.client.clone();
+                let cutoff = cutoff_30d.clone();
+                async move {
+                    let body = json!({
+                        "resourceNames": [format!("projects/{proj}")],
+                        "filter": format!(
+                            "protoPayload.authenticationInfo.principalEmail=\"{email}\" AND timestamp>=\"{cutoff}\""
+                        ),
+                        "orderBy": "timestamp desc",
+                        "pageSize": 1
+                    });
+                    let res = client
+                        .post_json(&client.endpoints.logging, "v2/entries:list", &body)
+                        .await;
+                    (proj, email, res)
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut sa_last_log: HashMap<
+            (String, String),
+            Option<(String, String, String, String, String)>,
+        > = HashMap::new();
+        for (proj, email, res) in log_results {
+            if let Ok(val) = res {
+                let entry = val
+                    .get("entries")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first());
+                if let Some(e) = entry {
+                    let ts = e
+                        .get("timestamp")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let pp = e.get("protoPayload").unwrap_or(&Value::Null);
+                    let rm = pp.get("requestMetadata").unwrap_or(&Value::Null);
+                    let ip = rm
+                        .get("callerIp")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown-ip")
+                        .to_string();
+                    let ua_raw = rm
+                        .get("callerSuppliedUserAgent")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown-ua");
+                    let ua: String = ua_raw.chars().take(40).collect();
+                    let method = pp
+                        .get("methodName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown-method")
+                        .to_string();
+                    let key_name = pp
+                        .get("authenticationInfo")
+                        .and_then(|a| a.get("serviceAccountKeyName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    sa_last_log.insert((proj, email), Some((ts, ip, ua, method, key_name)));
+                } else {
+                    sa_last_log.insert((proj, email), None);
+                }
+            }
+        }
+
+        let mut findings = Vec::new();
+        for (proj, email, key_id, age_days) in flagged_keys {
+            let severity = if age_days > 90 {
+                Severity::Critical
+            } else {
+                Severity::High
+            };
+
+            let pa_ok = pa_key_available.get(&proj).copied().unwrap_or(false);
+            let key_auth_str = match key_last_auth.get(&(proj.clone(), email.clone(), key_id.clone())) {
+                Some(ts) => {
+                    let ago = DateTime::parse_from_rfc3339(ts)
+                        .ok()
+                        .map(|dt| format!(" ({}d ago)", (now - dt.with_timezone(&Utc)).num_days()))
+                        .unwrap_or_default();
+                    format!("Key last auth: {ts}{ago}")
+                }
+                None if pa_ok => "Key last auth: Never in last 90d".to_string(),
+                None => "Key last auth: unavailable (enable policyanalyzer.googleapis.com or grant roles/policyanalyzer.activityAnalysisViewer)".to_string(),
+            };
+
+            let sa_auth_str = sa_last_auth
+                .get(&(proj.clone(), email.clone()))
+                .map(|ts| format!(" | SA last auth: {ts}"))
+                .unwrap_or_default();
+
+            let log_str = match sa_last_log.get(&(proj.clone(), email.clone())) {
+                Some(Some((ts, ip, ua, method, key_name))) => {
+                    let key_tag =
+                        if !key_name.is_empty() && key_name.ends_with(&format!("/{key_id}")) {
+                            " [this key]"
+                        } else {
+                            ""
+                        };
+                    format!(" | Last log: {ts} from IP {ip} ({ua}) calling {method}{key_tag}")
+                }
+                Some(None) => {
+                    if pa_ok
+                        && !key_last_auth.contains_key(&(
+                            proj.clone(),
+                            email.clone(),
+                            key_id.clone(),
+                        ))
+                    {
+                        " | Last log: No audit log activity in last 30d (likely dormant — safer to delete)".to_string()
+                    } else {
+                        " | Last log: No audit log activity in last 30d".to_string()
+                    }
+                }
+                None => " | Last log: unavailable".to_string(),
+            };
+
+            findings.push(Finding {
+                resource: format!("projects/{proj}/serviceAccounts/{email}/keys/{key_id}"),
+                severity,
+                title: format!("Active user-managed SA key ({age_days}d old)"),
+                detail: format!("{key_auth_str}{sa_auth_str}{log_str}"),
+                remediation: Some(format!(
+                    "gcloud iam service-accounts keys delete {key_id} --iam-account={email} --project={proj}"
+                )),
+            });
         }
 
         finalize_findings(
@@ -978,7 +1188,7 @@ impl Check for Gcp06AiWithoutBudget {
         "GCP-06"
     }
     fn name(&self) -> &'static str {
-        "AI APIs Enabled Without Billing Budgets"
+        "Gemini/AI, GPU, Compute & Storage APIs & Billing Guardrails"
     }
     fn category(&self) -> &'static str {
         "AI & Billing Guardrails"
@@ -988,9 +1198,31 @@ impl Check for Gcp06AiWithoutBudget {
     }
 
     async fn run(&self, ctx: &AuditContext) -> CheckResult {
+        const AI_APIS: &[&str] = &[
+            "generativelanguage.googleapis.com",
+            "aiplatform.googleapis.com",
+            "cloudaicompanion.googleapis.com",
+        ];
+        const COMPUTE_APIS: &[&str] = &[
+            "compute.googleapis.com",
+            "container.googleapis.com",
+            "notebooks.googleapis.com",
+            "dataproc.googleapis.com",
+            "run.googleapis.com",
+            "cloudfunctions.googleapis.com",
+        ];
+        const STORAGE_APIS: &[&str] = &[
+            "storage.googleapis.com",
+            "storage-component.googleapis.com",
+            "bigquery.googleapis.com",
+            "sqladmin.googleapis.com",
+            "spanner.googleapis.com",
+        ];
+
         let mut findings = Vec::new();
         let mut any_ok = false;
         let mut last_err = None;
+        let mut budget_cache: HashMap<String, Result<Vec<Value>, String>> = HashMap::new();
 
         for proj in &ctx.projects {
             let su_path = format!("v1/projects/{proj}/services?filter=state:ENABLED");
@@ -1010,7 +1242,10 @@ impl Check for Gcp06AiWithoutBudget {
                 Err(_) => continue,
             };
 
-            let mut ai_enabled = false;
+            let mut ai_enabled: Vec<String> = Vec::new();
+            let mut compute_enabled: Vec<String> = Vec::new();
+            let mut storage_enabled: Vec<String> = Vec::new();
+
             for svc in &services {
                 let name = svc
                     .get("config")
@@ -1022,16 +1257,31 @@ impl Check for Gcp06AiWithoutBudget {
                 if !short.is_empty() {
                     ctx.record_enabled_api(format!("{proj}:{short}")).await;
                 }
-                if short == "aiplatform.googleapis.com"
-                    || short == "generativelanguage.googleapis.com"
-                {
-                    ai_enabled = true;
+                if AI_APIS.contains(&short) {
+                    ai_enabled.push(short.to_string());
+                } else if COMPUTE_APIS.contains(&short) {
+                    compute_enabled.push(short.to_string());
+                } else if STORAGE_APIS.contains(&short) {
+                    storage_enabled.push(short.to_string());
                 }
             }
 
-            if !ai_enabled {
+            if ai_enabled.is_empty() && compute_enabled.is_empty() && storage_enabled.is_empty() {
                 continue;
             }
+
+            let mut cat_parts = Vec::new();
+            if !ai_enabled.is_empty() {
+                cat_parts.push(format!("Gemini/AI: {}", ai_enabled.join(", ")));
+            }
+            if !compute_enabled.is_empty() {
+                cat_parts.push(format!("Compute/GPU: {}", compute_enabled.join(", ")));
+            }
+            if !storage_enabled.is_empty() {
+                cat_parts.push(format!("Storage/Data: {}", storage_enabled.join(", ")));
+            }
+            let enabled_summary = cat_parts.join("; ");
+            let has_ai = !ai_enabled.is_empty();
 
             let billing_path = format!("v1/projects/{proj}/billingInfo");
             let billing_info = match ctx
@@ -1041,7 +1291,20 @@ impl Check for Gcp06AiWithoutBudget {
             {
                 Ok(b) => b,
                 Err(e) if e.is_permission_or_disabled() => {
-                    last_err = Some(e);
+                    last_err = Some(e.clone());
+                    findings.push(Finding {
+                        resource: format!("projects/{proj}"),
+                        severity: Severity::Medium,
+                        title: "High-spend/Gemini APIs enabled; billing status unverifiable"
+                            .to_string(),
+                        detail: format!(
+                            "Enabled: [{enabled_summary}] | Billing: unverifiable ({e})"
+                        ),
+                        remediation: Some(
+                            "Grant roles/billing.viewer to verify billing budgets and spend caps."
+                                .to_string(),
+                        ),
+                    });
                     continue;
                 }
                 Err(_) => continue,
@@ -1051,38 +1314,184 @@ impl Check for Gcp06AiWithoutBudget {
                 .get("billingAccountName")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if billing_account.is_empty() {
+            let billing_enabled = !billing_account.is_empty()
+                && billing_info
+                    .get("billingEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+
+            if !billing_enabled {
+                if has_ai {
+                    findings.push(Finding {
+                        resource: format!("projects/{proj}"),
+                        severity: Severity::Info,
+                        title: "Gemini/AI APIs enabled (billing disabled / free tier)".to_string(),
+                        detail: format!(
+                            "Enabled: [{enabled_summary}] | Billing: DISABLED (no paid spend possible)"
+                        ),
+                        remediation: None,
+                    });
+                }
                 continue;
             }
 
-            let budgets_path = format!("v1/{billing_account}/budgets");
-            match ctx
-                .client
-                .get_paginated(
-                    &ctx.client.endpoints.billingbudgets,
-                    &budgets_path,
-                    "budgets",
-                )
-                .await
-            {
-                Ok(budgets) => {
-                    if budgets.is_empty() {
-                        findings.push(Finding {
-                            resource: format!("projects/{proj}"),
-                            severity: Severity::High,
-                            title: "AI APIs enabled with no billing budget".to_string(),
-                            detail: format!(
-                                "Project {proj} has Vertex AI / Gemini APIs enabled on {billing_account}, which has 0 billing budgets configured."
-                            ),
-                            remediation: Some(format!(
-                                "gcloud billing budgets create --billing-account={} --display-name='AI Spend Guardrail' --budget-amount=100USD",
-                                billing_account.rsplit('/').next().unwrap_or(billing_account)
-                            )),
-                        });
-                    }
+            if !budget_cache.contains_key(billing_account) {
+                let budgets_path = format!("v1/{billing_account}/budgets");
+                let res = ctx
+                    .client
+                    .get_paginated(
+                        &ctx.client.endpoints.billingbudgets,
+                        &budgets_path,
+                        "budgets",
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
+                budget_cache.insert(billing_account.to_string(), res);
+            }
+
+            let budgets = match budget_cache.get(billing_account) {
+                Some(Ok(b)) => b,
+                Some(Err(err_str)) => {
+                    findings.push(Finding {
+                        resource: format!("projects/{proj}"),
+                        severity: Severity::Medium,
+                        title: "Gemini/AI or high-spend APIs enabled; billing budgets unverifiable"
+                            .to_string(),
+                        detail: format!(
+                            "Enabled: [{enabled_summary}] | Billing: {billing_account} (ACTIVE) | Budgets: unverifiable (missing roles/billing.viewer or billingbudgets.googleapis.com: {err_str})"
+                        ),
+                        remediation: Some(format!(
+                            "Grant roles/billing.viewer on {billing_account} to verify budget alerts and kill-switches."
+                        )),
+                    });
+                    continue;
                 }
-                Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
-                Err(_) => {}
+                None => continue,
+            };
+
+            let proj_ref = format!("projects/{proj}");
+            let applicable: Vec<&Value> = budgets
+                .iter()
+                .filter(|b| {
+                    let projs = b
+                        .get("budgetFilter")
+                        .and_then(|f| f.get("projects"))
+                        .and_then(|p| p.as_array());
+                    match projs {
+                        None => true,
+                        Some(arr) if arr.is_empty() => true,
+                        Some(arr) => arr
+                            .iter()
+                            .any(|v| v.as_str().map(|s| s == proj_ref).unwrap_or(false)),
+                    }
+                })
+                .collect();
+
+            if applicable.is_empty() {
+                let acct_id = billing_account
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(billing_account);
+                findings.push(Finding {
+                    resource: format!("projects/{proj}"),
+                    severity: Severity::High,
+                    title: if has_ai {
+                        "Gemini/AI APIs enabled with NO billing budget".to_string()
+                    } else {
+                        "High-spend APIs (Compute/GPU/Storage) enabled with NO billing budget"
+                            .to_string()
+                    },
+                    detail: format!(
+                        "Enabled: [{enabled_summary}] | Billing: {billing_account} (ACTIVE) | Budgets: NONE (0) | Auto-cap/Kill-switch: NONE"
+                    ),
+                    remediation: Some(format!(
+                        "gcloud billing budgets create --billing-account={acct_id} --display-name='GCP Spend Guardrail' --budget-amount=100USD"
+                    )),
+                });
+                continue;
+            }
+
+            let mut has_pubsub_killswitch = false;
+            let mut budget_summaries = Vec::new();
+            for b in &applicable {
+                let b_name = b
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unnamed-budget");
+                let amount_str =
+                    if let Some(spec) = b.get("amount").and_then(|a| a.get("specifiedAmount")) {
+                        let units = spec.get("units").and_then(|v| v.as_str()).unwrap_or("?");
+                        let curr = spec
+                            .get("currencyCode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("USD");
+                        format!("{units} {curr}")
+                    } else if b
+                        .get("amount")
+                        .and_then(|a| a.get("lastPeriodAmount"))
+                        .is_some()
+                    {
+                        "last-period".to_string()
+                    } else {
+                        "unknown-amount".to_string()
+                    };
+                let thresholds: Vec<String> = b
+                    .get("thresholdRules")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|r| r.get("thresholdPercent").and_then(|p| p.as_f64()))
+                            .map(|p| format!("{}%", (p * 100.0).round() as i64))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let thresh_str = if thresholds.is_empty() {
+                    "no thresholds".to_string()
+                } else {
+                    thresholds.join("/")
+                };
+                let pubsub = b
+                    .get("notificationsRule")
+                    .and_then(|n| n.get("pubsubTopic"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                if pubsub.is_some() {
+                    has_pubsub_killswitch = true;
+                }
+                budget_summaries.push(format!("{b_name} ({amount_str}, {thresh_str})"));
+            }
+            let budgets_desc = budget_summaries.join("; ");
+
+            if !has_pubsub_killswitch {
+                findings.push(Finding {
+                    resource: format!("projects/{proj}"),
+                    severity: Severity::Medium,
+                    title: if has_ai {
+                        "Gemini/AI & high-spend APIs have alert-only budget (no auto-cap kill-switch)"
+                            .to_string()
+                    } else {
+                        "High-spend APIs have alert-only budget (no auto-cap kill-switch)"
+                            .to_string()
+                    },
+                    detail: format!(
+                        "Enabled: [{enabled_summary}] | Billing: {billing_account} | Budgets: {budgets_desc} | Auto-cap/Kill-switch: NONE (email alerts only; GCP budgets do not stop spend automatically)"
+                    ),
+                    remediation: Some(
+                        "Wire a Pub/Sub kill-switch to your budget and set Service Usage quota ceilings (run --profile full for GCP-07)."
+                            .to_string(),
+                    ),
+                });
+            } else if has_ai {
+                findings.push(Finding {
+                    resource: format!("projects/{proj}"),
+                    severity: Severity::Info,
+                    title: "Gemini/AI APIs enabled with billing budget + Pub/Sub kill-switch"
+                        .to_string(),
+                    detail: format!(
+                        "Enabled: [{enabled_summary}] | Billing: {billing_account} | Budgets: {budgets_desc} | Auto-cap/Kill-switch: Pub/Sub configured"
+                    ),
+                    remediation: None,
+                });
             }
         }
 
@@ -1094,7 +1503,7 @@ impl Check for Gcp06AiWithoutBudget {
                     self.category(),
                     self.blast_radius(),
                     &err,
-                    "roles/billing.viewer",
+                    "roles/serviceusage.serviceUsageViewer",
                 ) {
                     return skip;
                 }
@@ -1107,7 +1516,7 @@ impl Check for Gcp06AiWithoutBudget {
             self.category(),
             self.blast_radius(),
             findings,
-            "All AI-enabled projects have billing budgets configured",
+            "All Gemini/AI and high-spend projects have billing budgets and kill-switch protections",
         )
     }
 }
@@ -1141,60 +1550,74 @@ impl Check for Gcp07VertexQuotaCeiling {
         let mut last_err = None;
 
         for proj in &ctx.projects {
-            // Gate on aiplatform.googleapis.com being enabled
-            let svc_path = format!("v1/projects/{proj}/services/aiplatform.googleapis.com");
-            match ctx
-                .client
-                .get_json(&ctx.client.endpoints.serviceusage, &svc_path)
-                .await
-            {
-                Ok(v) => {
-                    any_ok = true;
-                    if v.get("state").and_then(|s| s.as_str()) != Some("ENABLED") {
+            let targets = [
+                (
+                    "aiplatform.googleapis.com",
+                    "aiplatform.googleapis.com/generate_content_requests_per_minute_per_project_per_base_model",
+                    "1/min/{project}/{base_model}",
+                    "Vertex AI",
+                ),
+                (
+                    "generativelanguage.googleapis.com",
+                    "generativelanguage.googleapis.com/generate_content_requests_per_minute_per_project_per_model",
+                    "1/min/{project}/{model}",
+                    "Gemini Developer API",
+                ),
+            ];
+
+            for (svc_name, metric, unit, label) in targets {
+                let svc_path = format!("v1/projects/{proj}/services/{svc_name}");
+                match ctx
+                    .client
+                    .get_json(&ctx.client.endpoints.serviceusage, &svc_path)
+                    .await
+                {
+                    Ok(v) => {
+                        any_ok = true;
+                        if v.get("state").and_then(|s| s.as_str()) != Some("ENABLED") {
+                            continue;
+                        }
+                    }
+                    Err(e) if e.is_permission_or_disabled() => {
+                        last_err = Some(e);
                         continue;
                     }
+                    Err(_) => continue,
                 }
-                Err(e) if e.is_permission_or_disabled() => {
-                    last_err = Some(e);
-                    continue;
-                }
-                Err(_) => continue,
-            }
 
-            let metric = "aiplatform.googleapis.com/generate_content_requests_per_minute_per_project_per_base_model";
-            let unit = "1/min/{project}/{base_model}";
-            let path = format!(
-                "v1beta1/projects/{proj}/services/aiplatform.googleapis.com/consumerQuotaMetrics/{}/limits/{}/consumerOverrides",
-                urlencoding::encode(metric),
-                urlencoding::encode(unit)
-            );
-            match ctx
-                .client
-                .get_json(&ctx.client.endpoints.serviceusage, &path)
-                .await
-            {
-                Ok(val) => {
-                    let has_override = val
-                        .get("overrides")
-                        .and_then(|v| v.as_array())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false);
-                    if !has_override {
-                        findings.push(Finding {
-                            resource: format!("projects/{proj}/services/aiplatform.googleapis.com"),
-                            severity: Severity::Medium,
-                            title: "No custom Vertex AI RPM quota ceiling configured".to_string(),
-                            detail: format!(
-                                "Project {proj} uses default Vertex AI generate_content RPM limits without a consumer quota override."
-                            ),
-                            remediation: Some(format!(
-                                "gcloud alpha services quota update --service=aiplatform.googleapis.com --consumer=projects/{proj} --metric={metric} --unit={unit} --value=60"
-                            )),
-                        });
+                let path = format!(
+                    "v1beta1/projects/{proj}/services/{svc_name}/consumerQuotaMetrics/{}/limits/{}/consumerOverrides",
+                    urlencoding::encode(metric),
+                    urlencoding::encode(unit)
+                );
+                match ctx
+                    .client
+                    .get_json(&ctx.client.endpoints.serviceusage, &path)
+                    .await
+                {
+                    Ok(val) => {
+                        let has_override = val
+                            .get("overrides")
+                            .and_then(|v| v.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        if !has_override {
+                            findings.push(Finding {
+                                resource: format!("projects/{proj}/services/{svc_name}"),
+                                severity: Severity::Medium,
+                                title: format!("No custom {label} RPM quota ceiling configured"),
+                                detail: format!(
+                                    "Project {proj} uses default {label} generate_content RPM limits without a consumer quota override."
+                                ),
+                                remediation: Some(format!(
+                                    "gcloud alpha services quota update --service={svc_name} --consumer=projects/{proj} --metric={metric} --unit={unit} --value=60"
+                                )),
+                            });
+                        }
                     }
+                    Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
+                    Err(_) => {}
                 }
-                Err(e) if e.is_permission_or_disabled() => last_err = Some(e),
-                Err(_) => {}
             }
         }
 

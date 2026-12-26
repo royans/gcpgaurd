@@ -37,7 +37,7 @@ If you are an AI assistant or security analyst reviewing `gcpguard` output for a
 
 ### `GCP-01` — User-Managed Service Account JSON Keys (`quick`, `Dry-Run First`)
 - **Why it matters:** Static JSON keys never expire by default, are easily leaked in CI logs or developer laptops, and are the #1 initial-access vector in GCP compromises.
-- **What it checks:** Enumerates service accounts (via Cloud Asset Inventory or `iam.projects.serviceAccounts.list`) and inspects `keys?keyTypes=USER_MANAGED`. Flags active keys (`HIGH`) and keys `>90d` old (`CRITICAL`).
+- **What it checks:** Enumerates service accounts (via Cloud Asset Inventory or `iam.projects.serviceAccounts.list`) and inspects `keys?keyTypes=USER_MANAGED`. Flags active keys (`HIGH`) and keys `>90d` old (`CRITICAL`), and enriches each finding with best-effort **when** (Policy Analyzer `serviceAccountKeyLastAuthentication` / `serviceAccountLastAuthentication` up to 90d) and **where** (Cloud Logging last 30d `callerIp`, `callerSuppliedUserAgent`, and `methodName`) context.
 - **Recommended setup:** Use Workload Identity Federation (WIF), GCE/Cloud Run attached service accounts, or short-lived impersonated tokens instead of JSON keys.
 - **When deviations are OK:** Legacy third-party SaaS integrations that cannot yet speak OIDC/WIF; in that case, enforce `<90d` rotation and restrict the SA to a single least-privilege role.
 
@@ -85,15 +85,15 @@ If you are an AI assistant or security analyst reviewing `gcpguard` output for a
 
 ## 3. AI & Billing Guardrails
 
-### `GCP-06` — AI APIs Enabled Without Billing Budgets (`quick`, `Safe for Prod`)
-- **Why it matters:** Compromised credentials or runaway scripts calling Vertex AI / Gemini can rack up tens of thousands of dollars in hours.
-- **What it checks:** Checks if `aiplatform.googleapis.com` or `generativelanguage.googleapis.com` is enabled, then verifies the linked billing account has at least one budget (`billingbudgets.googleapis.com`).
-- **Recommended setup:** Attach a billing budget with 50%/90%/100% alert thresholds (and optional Pub/Sub kill-switch) on every AI-enabled billing account.
-- **When deviations are OK:** Enterprise orgs that enforce spend caps at a higher consolidated billing-account level where project-level viewers lack `roles/billing.viewer` (check will gracefully mark `SKIPPED`).
+### `GCP-06` — Gemini/AI, GPU, Compute & Storage APIs & Billing Guardrails (`quick`, `Safe for Prod`)
+- **Why it matters:** Compromised credentials or runaway scripts calling Vertex AI / Gemini, spinning up GPUs/VMs, or writing to Storage/BigQuery can rack up tens of thousands of dollars in hours.
+- **What it checks:** Inventories enabled Gemini/AI (`generativelanguage.googleapis.com`, `aiplatform.googleapis.com`, `cloudaicompanion.googleapis.com`), Compute/GPU (`compute`, `container`, `notebooks`, `dataproc`, `run`, `cloudfunctions`), and Storage/Data (`storage`, `bigquery`, `sqladmin`, `spanner`) APIs per project, then inspects `billingInfo` and `billingbudgets` (including alert thresholds and whether a `pubsubTopic` kill-switch is configured).
+- **Recommended setup:** Attach a billing budget with 50%/90%/100% alert thresholds **and** a Pub/Sub kill-switch (GCP budgets only send alerts by default and do not stop spend automatically).
+- **When deviations are OK:** Enterprise orgs that enforce spend caps at a higher consolidated billing-account level where project-level viewers lack `roles/billing.viewer`.
 
-### `GCP-07` — Vertex AI Quota Ceiling Audit (`full`, `Dry-Run First`)
-- **Why it matters:** Default Vertex AI RPM quotas can be high enough to enable costly abuse before billing alerts fire.
-- **What it checks:** On projects with `aiplatform.googleapis.com` enabled, checks Service Usage Consumer Quota overrides on `generate_content_requests_per_minute_per_project_per_base_model`.
+### `GCP-07` — Vertex AI & Gemini Quota Ceiling Audit (`full`, `Dry-Run First`)
+- **Why it matters:** Default Vertex AI and Gemini Developer API RPM quotas can be high enough to enable costly abuse before billing alerts fire.
+- **What it checks:** On projects with `aiplatform.googleapis.com` or `generativelanguage.googleapis.com` enabled, checks Service Usage Consumer Quota overrides on `generate_content_requests_per_minute_per_project_per_base_model` / `generate_content_requests_per_minute_per_project_per_model`.
 - **Recommended setup:** Set an explicit consumer quota override matching your expected peak traffic.
 - **When deviations are OK:** High-throughput production inference projects where default enterprise quotas are intentionally needed.
 

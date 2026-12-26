@@ -76,13 +76,19 @@ pub fn score_finding(check_id: &str, finding: &Finding, has_org: bool) -> RiskAs
             } else {
                 80
             };
+            let detail_lower = finding.detail.to_lowercase();
+            let hint = if detail_lower.contains("never in last 90d")
+                && detail_lower.contains("no audit log activity")
+            {
+                "Dormant key (no auth in 90d, no logs in 30d) — low blast radius to delete; verify no infrequent batch job uses it."
+            } else {
+                "Check SA IAM roles and usage context above before deleting to avoid breaking live workloads."
+            };
             RiskAssessment {
                 score,
                 priority: "P1",
                 needs_investigation: true,
-                investigation_hint: Some(
-                    "Check SA IAM roles and Cloud Logging usage before deleting to avoid breaking live workloads.",
-                ),
+                investigation_hint: Some(hint),
             }
         }
         // 7-day abuse triage & behavioral drift
@@ -116,7 +122,29 @@ pub fn score_finding(check_id: &str, finding: &Finding, has_org: bool) -> RiskAs
                 }
             }
         }
-        // High-risk privilege & compute exposures
+        // Gemini / AI & High-Spend APIs + Billing Guardrails
+        "GCP-06" => match finding.severity {
+            Severity::High => RiskAssessment {
+                score: 84,
+                priority: "P1",
+                needs_investigation: false,
+                investigation_hint: None,
+            },
+            Severity::Medium => RiskAssessment {
+                score: 62,
+                priority: "P2",
+                needs_investigation: true,
+                investigation_hint: Some(
+                    "GCP billing budgets only send alerts by default; add a Pub/Sub kill-switch or Service Usage quota caps to hard-limit spend.",
+                ),
+            },
+            _ => RiskAssessment {
+                score: 25,
+                priority: "P3",
+                needs_investigation: false,
+                investigation_hint: None,
+            },
+        },
         "GCP-05" | "GCP-08" | "GCP-13" | "GCP-16" | "GCP-20" | "GCP-23" | "GWS-01" | "GWS-02"
         | "GWS-04" | "GWS-05" => RiskAssessment {
             score: 78,
