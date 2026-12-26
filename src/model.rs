@@ -171,8 +171,13 @@ impl Serialize for Finding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PriorityFinding {
     pub check_id: String,
+    pub risk_score: u8,
+    pub priority: String,
     pub severity: Severity,
     pub blast_radius: BlastRadius,
+    pub needs_investigation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub investigation_hint: Option<String>,
     pub resource: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -307,6 +312,8 @@ pub struct AuditReport {
     pub missing_permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_priorities: Vec<PriorityFinding>,
+    #[serde(skip)]
+    pub all_priorities: Vec<PriorityFinding>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub truncated_findings: usize,
     pub results: Vec<CheckResult>,

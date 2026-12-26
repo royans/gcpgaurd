@@ -3,8 +3,6 @@ use crate::model::{AuditReport, CheckStatus, Severity};
 use anyhow::Result;
 use serde_json::json;
 
-const MAX_TERMINAL_FINDINGS_PER_CHECK: usize = 10;
-
 /// Strip ANSI CSI/OSC escape sequences and control characters from untrusted API strings.
 pub fn sanitize_terminal(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -56,17 +54,22 @@ pub fn render_report(
 }
 
 pub fn render_terminal(report: &AuditReport, use_color: bool, all_findings: bool) -> String {
-    let (green, yellow, red, dim, bold, reset) = if use_color {
+    let (green, yellow, red, cyan, dim, bold, reset) = if use_color {
         (
-            "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[2m", "\x1b[1m", "\x1b[0m",
+            "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m", "\x1b[2m", "\x1b[1m", "\x1b[0m",
         )
     } else {
-        ("", "", "", "", "", "")
+        ("", "", "", "", "", "", "")
     };
 
     let mut out = String::new();
+    let sep = "=".repeat(78);
+    let thin = "-".repeat(78);
+
+    // 1. Header Box
+    out.push_str(&format!("{sep}\n"));
     out.push_str(&format!(
-        "{bold}gcpguard v{} (built {}){reset} — Read-Only GCP & Google Workspace Security Posture Auditor\n",
+        "{bold}gcpguard v{} (built {}){reset} — Read-Only GCP & Workspace Security Auditor\n",
         report.version, report.build_time
     ));
     out.push_str(&format!(
@@ -74,87 +77,147 @@ pub fn render_terminal(report: &AuditReport, use_color: bool, all_findings: bool
         report.repository, report.docs_url
     ));
     out.push_str(&format!(
-        "Scope: {} | Profile: {:?} | Projects: {}\n",
+        "Scope: {} | Profile: {:?} | Projects: {} | Duration: {:.2}s\n",
         sanitize_terminal(&report.scope.to_string()),
         report.profile,
-        report.projects_scanned.len()
+        report.projects_scanned.len(),
+        report.duration_ms as f64 / 1000.0
     ));
-    out.push_str(&"-".repeat(78));
-    out.push('\n');
 
-    for r in &report.results {
+    let (mut p0, mut p1, mut p2, mut p3) = (0usize, 0usize, 0usize, 0usize);
+    for p in &report.all_priorities {
+        match p.priority.as_str() {
+            "P0" => p0 += 1,
+            "P1" => p1 += 1,
+            "P2" => p2 += 1,
+            _ => p3 += 1,
+        }
+    }
+    out.push_str(&format!(
+        "Checks: {green}{} PASS{reset} | {yellow}{} WARN{reset} | {red}{} FAIL{reset} | {dim}{} SKIPPED{reset}\n",
+        report.summary.passed, report.summary.warned, report.summary.failed, report.summary.skipped
+    ));
+    out.push_str(&format!(
+        "Priorities: {red}{} P0 Immediate{reset} | {red}{} P1 Urgent{reset} | {yellow}{} P2 Moderate{reset} | {dim}{} P3 Review{reset}\n",
+        p0, p1, p2, p3
+    ));
+    out.push_str(&format!("{sep}\n"));
+
+    // 2. Priority Action Queue (sorted highest risk_score -> lowest)
+    if !report.all_priorities.is_empty() {
+        out.push_str(&format!(
+            "\n{bold}PRIORITY ACTION QUEUE (Highest Risk First){reset}\n{thin}\n"
+        ));
+        let mut p3_by_check: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut p3_suppressed: usize = 0;
+
+        for (idx, p) in report.all_priorities.iter().enumerate() {
+            if !all_findings && p.priority == "P3" {
+                let count = p3_by_check.entry(p.check_id.clone()).or_insert(0);
+                *count += 1;
+                if *count > 3 {
+                    p3_suppressed += 1;
+                    continue;
+                }
+            }
+
+            let p_color = match p.priority.as_str() {
+                "P0" | "P1" => red,
+                "P2" => yellow,
+                _ => dim,
+            };
+            out.push_str(&format!(
+                "{bold}#{:<2}{reset} {p_color}[{:>3}/100 {}]{reset} {cyan}{:<6}{reset} {}\n",
+                idx + 1,
+                p.risk_score,
+                p.priority,
+                p.check_id,
+                sanitize_terminal(&p.resource)
+            ));
+            out.push_str(&format!(
+                "    Issue: {} ({})\n",
+                sanitize_terminal(&p.title),
+                p.blast_radius
+            ));
+            if p.needs_investigation {
+                if let Some(hint) = &p.investigation_hint {
+                    out.push_str(&format!(
+                        "    {yellow}? Investigate:{reset} {}\n",
+                        sanitize_terminal(hint)
+                    ));
+                }
+            }
+            if let Some(cmd) = &p.remediation_command {
+                out.push_str(&format!(
+                    "    {dim}Fix:{reset} {}\n",
+                    sanitize_terminal(cmd)
+                ));
+            } else if let Some(guide) = &p.remediation_guidance {
+                out.push_str(&format!(
+                    "    {dim}Fix:{reset} {}\n",
+                    sanitize_terminal(guide)
+                ));
+            }
+        }
+        if p3_suppressed > 0 {
+            out.push_str(&format!(
+                "{dim}... +{p3_suppressed} more P3 review finding(s) collapsed (pass --all-findings or --format json to list all){reset}\n"
+            ));
+        }
+    }
+
+    // 3. Compact Check Matrix (FAIL -> WARN -> PASS -> SKIPPED)
+    out.push_str(&format!("\n{bold}CHECK MATRIX{reset}\n{thin}\n"));
+    let mut sorted_results: Vec<_> = report.results.iter().collect();
+    sorted_results.sort_by_key(|r| match r.status {
+        CheckStatus::Fail => 0,
+        CheckStatus::Warn => 1,
+        CheckStatus::Pass => 2,
+        CheckStatus::Skipped => 3,
+    });
+    for r in &sorted_results {
         let tag = match r.status {
             CheckStatus::Pass => format!("{green}[PASS]   {reset}"),
             CheckStatus::Warn => format!("{yellow}[WARN]   {reset}"),
             CheckStatus::Fail => format!("{red}[FAIL]   {reset}"),
             CheckStatus::Skipped => format!("{dim}[SKIPPED]{reset}"),
         };
+        let count_str = if r.findings.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} findings)", r.findings.len())
+        };
         out.push_str(&format!(
-            "{} {:<7} {:<45} ({})\n",
+            "{} {:<6} {:<48}{} {dim}[{}]{reset}\n",
             tag,
             r.id,
             sanitize_terminal(&r.name),
+            count_str,
             r.blast_radius
         ));
-        if r.status == CheckStatus::Skipped {
-            if let Some(reason) = &r.skip_reason {
-                out.push_str(&format!(
-                    "         {dim}Reason: {}{reset}\n",
-                    sanitize_terminal(reason)
-                ));
-            }
-        }
-        let limit = if all_findings {
-            r.findings.len()
-        } else {
-            MAX_TERMINAL_FINDINGS_PER_CHECK
-        };
-        for f in r.findings.iter().take(limit) {
-            let sev_color = match f.severity {
-                Severity::Critical | Severity::High => red,
-                Severity::Medium => yellow,
-                Severity::Low | Severity::Info => dim,
+    }
+
+    // 4. Compact Skipped Checks Summary
+    let skipped: Vec<_> = sorted_results
+        .iter()
+        .filter(|r| r.status == CheckStatus::Skipped)
+        .collect();
+    if !skipped.is_empty() {
+        out.push_str(&format!("\n{bold}SKIPPED CHECKS{reset}\n{thin}\n"));
+        for r in skipped {
+            let reason = r.skip_reason.as_deref().unwrap_or("");
+            let note = if reason.contains("not been used in project") || reason.contains("disabled")
+            {
+                "API disabled in project (unused — safe unless feature is needed)"
+            } else {
+                "Missing read-only IAM permission (see docs/iam-setup.md)"
             };
-            out.push_str(&format!(
-                "         - {sev_color}[{}]{reset} {}: {}\n",
-                f.severity,
-                sanitize_terminal(&f.resource),
-                sanitize_terminal(&f.title)
-            ));
-            if let Some(rem) = &f.remediation {
-                out.push_str(&format!(
-                    "           {dim}Fix: {}{reset}\n",
-                    sanitize_terminal(rem)
-                ));
-            }
-        }
-        if !all_findings && r.findings.len() > MAX_TERMINAL_FINDINGS_PER_CHECK {
-            out.push_str(&format!(
-                "         {dim}... and {} more finding(s) (pass --all-findings or --format json){reset}\n",
-                r.findings.len() - MAX_TERMINAL_FINDINGS_PER_CHECK
-            ));
+            out.push_str(&format!("  {dim}{:<6} {}{reset}\n", r.id, note));
         }
     }
 
-    out.push_str(&"-".repeat(78));
-    out.push('\n');
-    out.push_str(&format!(
-        "Summary: {} checks | {green}{} PASS{reset} | {yellow}{} WARN{reset} | {red}{} FAIL{reset} | {dim}{} SKIPPED{reset} ({:.2}s)\n",
-        report.summary.total_checks,
-        report.summary.passed,
-        report.summary.warned,
-        report.summary.failed,
-        report.summary.skipped,
-        report.duration_ms as f64 / 1000.0
-    ));
-    out.push_str(&format!(
-        "Findings: {red}{} CRITICAL{reset} | {red}{} HIGH{reset} | {yellow}{} MEDIUM{reset} | {} LOW | {} INFO\n",
-        report.summary.critical_findings,
-        report.summary.high_findings,
-        report.summary.medium_findings,
-        report.summary.low_findings,
-        report.summary.info_findings
-    ));
+    out.push_str(&format!("{thin}\n"));
     out.push_str(&format!(
         "{dim}Check details & LLM remediation context: {}{reset}\n",
         report.docs_url

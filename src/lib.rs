@@ -8,4 +8,5 @@ pub mod ioc;
 pub mod mcp;
 pub mod model;
 pub mod output;
+pub mod risk;
 pub mod tripwire;

@@ -6,8 +6,9 @@ use crate::client::ApiError;
 use crate::context::AuditContext;
 use crate::model::{
     classify_remediation, AuditReport, BlastRadius, CheckResult, CheckStatus, Finding,
-    PriorityFinding, Profile, ReportSummary, Severity,
+    PriorityFinding, Profile, ReportSummary, Scope, Severity,
 };
+use crate::risk::score_finding;
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
@@ -162,9 +163,11 @@ pub async fn run_audit(
     };
     let mut missing_set: HashSet<String> = HashSet::new();
     let mut priorities: Vec<PriorityFinding> = Vec::new();
+    let has_org = !ctx.orgs.is_empty() || matches!(ctx.scope, Scope::Org(_));
 
     for r in &mut results {
-        r.findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
+        r.findings
+            .sort_by_key(|a| std::cmp::Reverse(score_finding(&r.id, a, has_org).score));
         match r.status {
             CheckStatus::Pass => summary.passed += 1,
             CheckStatus::Warn => summary.warned += 1,
@@ -184,12 +187,17 @@ pub async fn run_audit(
                 Severity::Low => summary.low_findings += 1,
                 Severity::Info => summary.info_findings += 1,
             }
+            let risk = score_finding(&r.id, f, has_org);
             let (remediation_command, remediation_guidance) =
                 classify_remediation(f.remediation.as_deref());
             priorities.push(PriorityFinding {
                 check_id: r.id.clone(),
+                risk_score: risk.score,
+                priority: risk.priority.to_string(),
                 severity: f.severity,
                 blast_radius: r.blast_radius,
+                needs_investigation: risk.needs_investigation,
+                investigation_hint: risk.investigation_hint.map(|s| s.to_string()),
                 resource: f.resource.clone(),
                 title: f.title.clone(),
                 remediation_command,
@@ -198,8 +206,14 @@ pub async fn run_audit(
         }
     }
 
-    priorities.sort_by_key(|a| std::cmp::Reverse(a.severity));
-    priorities.truncate(10);
+    priorities.sort_by_key(|a| {
+        (
+            std::cmp::Reverse(a.risk_score),
+            std::cmp::Reverse(a.severity),
+        )
+    });
+    let all_priorities = priorities.clone();
+    priorities.truncate(25);
     let mut missing_permissions: Vec<String> = missing_set.into_iter().collect();
     missing_permissions.sort();
 
@@ -218,6 +232,7 @@ pub async fn run_audit(
         summary,
         missing_permissions,
         top_priorities: priorities,
+        all_priorities,
         truncated_findings: 0,
         results,
     }

@@ -670,7 +670,8 @@ async fn test_agent_usability_filters_priorities_and_remediation_split() {
     let mut report = run_audit(&ctx, false, &[], &[], true).await;
     assert!(!report.missing_permissions.is_empty());
     assert!(!report.top_priorities.is_empty());
-    assert_eq!(report.top_priorities[0].severity, Severity::Critical);
+    assert_eq!(report.top_priorities[0].check_id, "GCP-08");
+    assert_eq!(report.top_priorities[0].priority, "P1");
 
     report.apply_filters(true, Some(Severity::High), Some(1));
     assert!(report.results.iter().all(|r| r.status != CheckStatus::Pass));
@@ -789,6 +790,48 @@ async fn test_gcp04_ignores_google_managed_service_agent_and_header_links() {
     let term = render_report(&report, FormatArg::Terminal, false, false).unwrap();
     assert!(term.contains("https://github.com/royans/gcpgaurd"));
     assert!(term.contains("https://github.com/royans/gcpgaurd/blob/main/docs/checks.md"));
+    assert!(term.contains("CHECK MATRIX"));
+}
+
+#[test]
+fn test_risk_scoring_prioritizes_public_and_keys_above_standalone_gmail() {
+    use gcpguard::model::{Finding, Severity};
+    use gcpguard::risk::score_finding;
+
+    let pub_finding = Finding {
+        resource: "gs://pub".to_string(),
+        severity: Severity::Critical,
+        title: "GCS bucket grants public access".to_string(),
+        detail: String::new(),
+        remediation: None,
+    };
+    let sa_key = Finding {
+        resource: "sa/keys/k1".to_string(),
+        severity: Severity::Critical,
+        title: "Active user-managed SA key (391d old)".to_string(),
+        detail: String::new(),
+        remediation: None,
+    };
+    let gmail_owner = Finding {
+        resource: "projects/p".to_string(),
+        severity: Severity::Critical,
+        title: "Personal @gmail.com principal holds roles/owner".to_string(),
+        detail: String::new(),
+        remediation: None,
+    };
+
+    let s_pub = score_finding("GCP-03", &pub_finding, false);
+    let s_key = score_finding("GCP-01", &sa_key, false);
+    let s_gmail_standalone = score_finding("GCP-04", &gmail_owner, false);
+    let s_gmail_org = score_finding("GCP-04", &gmail_owner, true);
+
+    assert_eq!(s_pub.priority, "P0");
+    assert_eq!(s_key.priority, "P1");
+    assert_eq!(s_gmail_standalone.priority, "P3");
+    assert_eq!(s_gmail_org.priority, "P1");
+    assert!(s_pub.score > s_key.score);
+    assert!(s_key.score > s_gmail_standalone.score);
+    assert!(s_gmail_standalone.needs_investigation);
 }
 
 #[tokio::test]
