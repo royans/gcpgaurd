@@ -1,0 +1,10 @@
+title = "gcpguard gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic test fixtures in tests/"
+paths = [
+  '''^tests/''',
+]

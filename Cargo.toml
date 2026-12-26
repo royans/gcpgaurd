@@ -1,0 +1,40 @@
+[package]
+name = "gcpguard"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, zero-dependency, 100% read-only GCP and optional Google Workspace security posture auditor"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/royans/gcpgaurd"
+homepage = "https://github.com/royans/gcpgaurd"
+
+[lib]
+name = "gcpguard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gcpguard"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "5.0"
+futures = "0.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "gzip"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.38", features = ["full"] }
+urlencoding = "2.1"
+
+[dev-dependencies]
+tempfile = "3.10"
+wiremock = "0.6"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

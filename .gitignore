@@ -1,0 +1,67 @@
+# ==============================================================================
+# Build & Rust Artifacts
+# ==============================================================================
+/target/
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# ==============================================================================
+# GCP & Cloud Credentials (Never commit service account keys or ADC)
+# ==============================================================================
+*service-account*.json
+*service_account*.json
+*-credentials.json
+application_default_credentials.json
+adc.json
+gcloud*.json
+*.pem
+*.key
+*.pkcs8
+*.crt
+*.cer
+*.der
+*.p12
+*.pfx
+*id_ed25519*
+*id_rsa*
+*id_ecdsa*
+*id_dsa*
+authorized_keys
+known_hosts
+
+# ==============================================================================
+# Runtime Configs, Env Files & Audit Outputs
+# ==============================================================================
+.env
+.env.*
+*.env
+*.secret
+*.token
+.gcpguard/
+**/.gcpguard/
+baseline-*.json
+*baseline*.json
+audit*.json
+audit*.sarif
+audit*.md
+report*.json
+report*.sarif
+report*.md
+*.sarif
+
+# ==============================================================================
+# Logs, Dumps, OS & IDE Caches
+# ==============================================================================
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.gemini/
+.system_generated/
