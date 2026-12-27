@@ -1569,3 +1569,72 @@ async fn test_false_positive_reductions_and_ignore_file() {
         CheckStatus::Pass
     );
 }
+
+#[tokio::test]
+async fn test_remediation_safety_and_orgpolicy_v2() {
+    let server = MockServer::start().await;
+
+    // GCP-01
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/demo-proj/serviceAccounts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accounts": [{"email": "sa@demo-proj.iam.gserviceaccount.com"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/v1/projects/demo-proj/serviceAccounts/.*/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [{"name": "projects/demo-proj/serviceAccounts/sa/keys/k1", "validAfterTime": "2020-01-01T00:00:00Z"}]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-02 (404 -> MISSING)
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"/v2/projects/demo-proj/policies/.*:getEffectivePolicy",
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    // GCP-04 (standalone gmail owner)
+    Mock::given(method("POST"))
+        .and(path("/v3/projects/demo-proj:getIamPolicy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "bindings": [{"role": "roles/owner", "members": ["user:solo@gmail.com"]}]
+        })))
+        .mount(&server)
+        .await;
+
+    // GCP-13
+    Mock::given(method("GET"))
+        .and(path("/v2/projects/demo-proj/locations/global/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [{"name": "projects/demo-proj/locations/global/keys/k1"}]
+        })))
+        .mount(&server)
+        .await;
+
+    let ctx = make_ctx(&server, Profile::Quick).await;
+
+    let r1 = run_one(&ctx, "GCP-01").await;
+    let rem1 = r1.findings[0].remediation.as_deref().unwrap_or("");
+    assert!(rem1.contains("keys disable"));
+    assert!(!rem1.contains("keys delete"));
+
+    let r2 = run_one(&ctx, "GCP-02").await;
+    let rem2 = r2.findings[0].remediation.as_deref().unwrap_or("");
+    assert!(rem2.contains("gcloud org-policies set-policy"));
+    assert!(rem2.contains("gcloud org-policies reset"));
+    assert!(!rem2.contains("enable-enforce"));
+
+    let r4 = run_one(&ctx, "GCP-04").await;
+    assert!(r4.findings[0].detail.to_lowercase().contains("lockout"));
+
+    let r13 = run_one(&ctx, "GCP-13").await;
+    let rem13 = r13.findings[0].remediation.as_deref().unwrap_or("");
+    assert!(rem13.contains("--append"));
+    assert!(!rem13.contains("generativelanguage.googleapis.com"));
+}

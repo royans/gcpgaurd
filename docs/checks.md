@@ -38,13 +38,13 @@ If you are an AI assistant or security analyst reviewing `gcpguard` output for a
 ### `GCP-01` — User-Managed Service Account JSON Keys (`quick`, `Dry-Run First`)
 - **Why it matters:** Static JSON keys never expire by default, are easily leaked in CI logs or developer laptops, and are the #1 initial-access vector in GCP compromises.
 - **What it checks:** Enumerates service accounts (via Cloud Asset Inventory or `iam.projects.serviceAccounts.list`) and inspects `keys?keyTypes=USER_MANAGED`. Flags active keys (`HIGH`) and keys `>90d` old (`CRITICAL`), and enriches each finding with best-effort **when** (Policy Analyzer `serviceAccountKeyLastAuthentication` / `serviceAccountLastAuthentication` up to 90d) and **where** (Cloud Logging last 30d `callerIp`, `callerSuppliedUserAgent`, and `methodName`) context.
-- **Recommended setup:** Use Workload Identity Federation (WIF), GCE/Cloud Run attached service accounts, or short-lived impersonated tokens instead of JSON keys.
+- **Recommended setup:** Use Workload Identity Federation (WIF), GCE/Cloud Run attached service accounts, or short-lived impersonated tokens instead of JSON keys. When remediating active keys, **disable first** (`gcloud iam service-accounts keys disable ...`) so you can roll back with `keys enable` if CI/CD or Firebase Admin SDKs break, and only `keys delete` after confirming zero impact.
 - **When deviations are OK:** Legacy third-party SaaS integrations that cannot yet speak OIDC/WIF; in that case, enforce `<90d` rotation and restrict the SA to a single least-privilege role.
 
 ### `GCP-04` — Personal `@gmail.com` & External Principals (`quick`, `Safe for Prod`)
 - **Why it matters:** Personal `@gmail.com` accounts and external contractor domains bypass corporate SSO, 2SV policies, and offboarding.
 - **What it checks:** Inspects project/org IAM bindings for `@gmail.com`, external `user:`/`group:`/`domain:` principals (inferred from the most frequent org domain), and cross-project service accounts holding `roles/owner`, `roles/editor`, `roles/billing.admin`, or `roles/billing.user`.
-- **Recommended setup:** Bind privileged roles exclusively to corporate Cloud Identity / Google Workspace groups.
+- **Recommended setup:** Bind privileged roles exclusively to corporate Cloud Identity / Google Workspace groups. **Lockout warning:** Before removing a `roles/owner` binding, verify another active owner/admin exists so you do not lock yourself out of the project.
 - **When deviations are OK:** Solo-developer personal sandbox projects where `@gmail.com` is the project owner, or explicitly approved MSP/partner break-glass groups.
 
 ### `GCP-05` — Over-Broad `actAs` & Token Creator Bindings (`quick`, `Dry-Run First`)
@@ -62,7 +62,7 @@ If you are an AI assistant or security analyst reviewing `gcpguard` output for a
 ### `GCP-13` — Unrestricted GCP API Keys (`quick`, `Dry-Run First`)
 - **Why it matters:** Unrestricted `AIzaSy...` keys can be abused from any IP/referrer against any enabled API (including Gemini / Vertex AI), fueling shadow AI relay abuse.
 - **What it checks:** Calls `apikeys.googleapis.com/v2/projects/{p}/locations/global/keys` and flags keys missing `apiTargets` or client restrictions (`serverKeyRestrictions` / `browserKeyRestrictions`).
-- **Recommended setup:** Restrict every API key to the exact APIs it needs and bind it to server IPs, HTTP referrers, or mobile app IDs.
+- **Recommended setup:** Restrict every API key to the exact APIs it needs (`--api-target=service=<API>`, passing `--append` to preserve existing targets) and bind it to server IPs, HTTP referrers, or mobile app IDs. Pair with `gcp.restrictServiceUsage` if guarding Gemini APIs, since `restrictServiceUsage` alone does not reliably block API-key-authenticated `generativelanguage.googleapis.com` calls.
 - **When deviations are OK:** Rarely — even public Maps/Firebase keys should have HTTP referrer or Android/iOS app restrictions.
 
 ### `GCP-25` — Workload Identity Federation Unconditioned Providers (`full`, `Dry-Run First`)
@@ -78,7 +78,9 @@ If you are an AI assistant or security analyst reviewing `gcpguard` output for a
 ### `GCP-02` — Preventive Organization Policies (`quick`, `Dry-Run First`)
 - **Why it matters:** Detective alerts are too late if an attacker can still create SA keys, make buckets public, or deploy unauthenticated Cloud Run services.
 - **What it checks:** Checks Org Policy API v2 for `ENFORCED` vs `DRY-RUN` vs `MISSING` on `iam.disableServiceAccountKeyCreation`, `iam.disableServiceAccountKeyUpload`, `run.allowedIngress`, `iam.allowedPolicyMemberDomains`, `storage.publicAccessPrevention`, and `gcp.restrictServiceUsage`.
-- **Recommended setup:** Enforce all 6 at the Organization level and grant narrow folder/project exemptions only where required.
+- **Recommended setup:** Enforce all 6 at the Organization level using Org Policy v2 YAML (`gcloud org-policies set-policy policy.yaml`, rollback with `gcloud org-policies reset <CONSTRAINT> --organization=<ORG_ID>`).
+  - **Dry-Run (`dryRunSpec`) vs. Folder-Staged Rollout:** Only use `dryRunSpec` on constraints that support it (e.g., `gcp.restrictServiceUsage`, managed constraints, custom constraints). For legacy constraints (`iam.disableServiceAccountKeyCreation`, `run.allowedIngress`, `iam.allowedPolicyMemberDomains`), roll out via folder hierarchy (`sandbox -> dev -> prod`) and tag-based conditional exceptions.
+  - **Gemini API Caveat:** `gcp.restrictServiceUsage` does not reliably block API-key-authenticated calls to `generativelanguage.googleapis.com`; always pair it with `GCP-13` API key restrictions.
 - **When deviations are OK:** Standalone solo projects without an Organization resource (Org Policies require an Organization/Folder or project-level Org Policy Admin).
 
 ---

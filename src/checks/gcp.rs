@@ -499,7 +499,7 @@ impl Check for Gcp01SaKeys {
                 title: format!("Active user-managed SA key ({age_days}d old)"),
                 detail: format!("{key_auth_str}{sa_auth_str}{log_str}"),
                 remediation: Some(format!(
-                    "gcloud iam service-accounts keys delete {key_id} --iam-account={email} --project={proj}"
+                    "gcloud iam service-accounts keys disable {key_id} --iam-account={email} --project={proj}"
                 )),
             });
         }
@@ -607,19 +607,23 @@ impl Check for Gcp02OrgPolicies {
                                 | "iam.disableServiceAccountKeyUpload"
                                 | "storage.publicAccessPrevention"
                         );
+                        let scope_flag = match &ctx.scope {
+                            Scope::Project(id) => format!("--project={id}"),
+                            Scope::Folder(id) => format!("--folder={id}"),
+                            Scope::Org(id) => format!("--organization={id}"),
+                            Scope::All => parent
+                                .strip_prefix("organizations/")
+                                .map(|id| format!("--organization={id}"))
+                                .unwrap_or_else(|| "--project=<PROJECT_ID>".to_string()),
+                        };
                         let rem = if is_bool {
-                            let scope_flag = match &ctx.scope {
-                                Scope::Project(id) => format!("--project={id}"),
-                                Scope::Folder(id) => format!("--folder={id}"),
-                                Scope::Org(id) => format!("--organization={id}"),
-                                Scope::All => parent
-                                    .strip_prefix("organizations/")
-                                    .map(|id| format!("--organization={id}"))
-                                    .unwrap_or_else(|| "--project=<PROJECT_ID>".to_string()),
-                            };
-                            format!("gcloud org-policies enable-enforce {constraint} {scope_flag}")
+                            format!(
+                                "Enforce {constraint} on {parent} via Org Policy v2 YAML: gcloud org-policies set-policy <policy.yaml> (rollback: gcloud org-policies reset {constraint} {scope_flag})"
+                            )
                         } else {
-                            format!("Configure list constraint {constraint} on {parent} via gcloud org-policies set-policy")
+                            format!(
+                                "Configure {constraint} on {parent} via Org Policy v2 YAML: gcloud org-policies set-policy <policy.yaml> (rollback: gcloud org-policies reset {constraint} {scope_flag})"
+                            )
                         };
                         findings.push(Finding {
                             resource: format!("{parent}/policies/{constraint}"),
@@ -640,19 +644,23 @@ impl Check for Gcp02OrgPolicies {
                             | "iam.disableServiceAccountKeyUpload"
                             | "storage.publicAccessPrevention"
                     );
+                    let scope_flag = match &ctx.scope {
+                        Scope::Project(id) => format!("--project={id}"),
+                        Scope::Folder(id) => format!("--folder={id}"),
+                        Scope::Org(id) => format!("--organization={id}"),
+                        Scope::All => parent
+                            .strip_prefix("organizations/")
+                            .map(|id| format!("--organization={id}"))
+                            .unwrap_or_else(|| "--project=<PROJECT_ID>".to_string()),
+                    };
                     let rem = if is_bool {
-                        let scope_flag = match &ctx.scope {
-                            Scope::Project(id) => format!("--project={id}"),
-                            Scope::Folder(id) => format!("--folder={id}"),
-                            Scope::Org(id) => format!("--organization={id}"),
-                            Scope::All => parent
-                                .strip_prefix("organizations/")
-                                .map(|id| format!("--organization={id}"))
-                                .unwrap_or_else(|| "--project=<PROJECT_ID>".to_string()),
-                        };
-                        format!("gcloud org-policies enable-enforce {constraint} {scope_flag}")
+                        format!(
+                            "Enforce {constraint} on {parent} via Org Policy v2 YAML: gcloud org-policies set-policy <policy.yaml> (rollback: gcloud org-policies reset {constraint} {scope_flag})"
+                        )
                     } else {
-                        format!("Configure list constraint {constraint} on {parent} via gcloud org-policies set-policy")
+                        format!(
+                            "Configure {constraint} on {parent} via Org Policy v2 YAML: gcloud org-policies set-policy <policy.yaml> (rollback: gcloud org-policies reset {constraint} {scope_flag})"
+                        )
                     };
                     findings.push(Finding {
                         resource: format!("{parent}/policies/{constraint}"),
@@ -672,7 +680,7 @@ impl Check for Gcp02OrgPolicies {
                             self.category(),
                             self.blast_radius(),
                             format!(
-                                "Missing roles/orgpolicy.policyViewer or orgpolicy.googleapis.com: {e}"
+                                "Missing roles/orgpolicy.policyViewer or orgpolicy.googleapis.com: {e} (No-Org/project fallback: rely on GCP-01, GCP-03, GCP-09, and GCP-13 for project-level checks)"
                             ),
                         );
                     }
@@ -1114,6 +1122,24 @@ impl Check for Gcp04ExternalPrincipals {
                 .unwrap_or(false);
 
             if is_gmail || is_external_user_or_group || is_cross_project_sa {
+                let lockout_note = if role == "roles/owner" {
+                    " WARNING: Verify another active owner/admin exists before removing this binding to avoid project lockout."
+                } else {
+                    ""
+                };
+                let is_standalone_gmail_owner = is_gmail
+                    && role == "roles/owner"
+                    && ctx.orgs.is_empty()
+                    && !matches!(ctx.scope, Scope::Org(_));
+                let rem = if is_standalone_gmail_owner {
+                    format!(
+                        "Verify a replacement corporate/Cloud Identity owner exists first, then run: gcloud projects remove-iam-policy-binding {proj} --member='{member}' --role='{role}'"
+                    )
+                } else {
+                    format!(
+                        "gcloud projects remove-iam-policy-binding {proj} --member='{member}' --role='{role}'"
+                    )
+                };
                 findings.push(Finding {
                     resource: format!("projects/{proj}"),
                     severity: Severity::Critical,
@@ -1123,11 +1149,9 @@ impl Check for Gcp04ExternalPrincipals {
                         format!("External principal holds {role}")
                     },
                     detail: format!(
-                        "{member} holds privileged role {role} on project {proj}."
+                        "{member} holds privileged role {role} on project {proj}.{lockout_note}"
                     ),
-                    remediation: Some(format!(
-                        "gcloud projects remove-iam-policy-binding {proj} --member='{member}' --role='{role}'"
-                    )),
+                    remediation: Some(rem),
                 });
             }
         }
@@ -2564,7 +2588,7 @@ impl Check for Gcp13UnrestrictedApiKeys {
                                     "API key {name} lacks full API target and IP/referrer restrictions."
                                 ),
                                 remediation: Some(format!(
-                                    "gcloud services api-keys update {name} --api-target=service=generativelanguage.googleapis.com"
+                                    "Restrict key {name} to required APIs and clients: gcloud services api-keys update {name} --api-target=service=<REQUIRED_API> --allowed-ips=<IP_OR_CIDR> (or --allowed-referrers=<URL>; use --append to preserve existing targets)"
                                 )),
                             });
                         }
@@ -2790,7 +2814,7 @@ impl Check for Gcp15VpcServiceControls {
                     self.name(),
                     self.category(),
                     self.blast_radius(),
-                    "VPC-SC Access Context Manager requires --org <id> scope",
+                    "VPC-SC Access Context Manager requires an Organization (--org <id>). Project-level fallback: enforce GCS PAP/UBLA (GCP-09), API key restrictions (GCP-13), and VPC firewall hardening (GCP-24).",
                 );
             }
         };

@@ -55,7 +55,7 @@ gcpguard v0.1.0 | Scope: projects/my-prod-project | Profile: Quick | Projects: 1
 ------------------------------------------------------------------------------
 [FAIL]    GCP-01  User-Managed Service Account JSON Keys        (Dry-Run First)
          - [CRITICAL] projects/my-prod-project/serviceAccounts/ci@.../keys/a1b2: Active user-managed SA key (142d old)
-           Fix: gcloud iam service-accounts keys delete a1b2 --iam-account=ci@... --project=my-prod-project
+           Fix: gcloud iam service-accounts keys disable a1b2 --iam-account=ci@... --project=my-prod-project
 [PASS]    GCP-02  Preventive Organization Policies              (Dry-Run First)
 [PASS]    GCP-03  Public Exposure (allUsers / allAuthenticatedUsers) (Dry-Run First)
 ...
